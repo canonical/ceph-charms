@@ -626,3 +626,107 @@ class ApacheContextTest(CharmTestCase):
     def setUp(self):
         super(ApacheContextTest, self).setUp(context, TO_PATCH)
         self.config.side_effect = self.test_config.get
+
+    @patch('ceph_radosgw_context.context.ApacheSSLContext.__call__')
+    def test_ctxt_multiple_public_hostnames(self, mock_apache_ssl_context):
+        self.test_config.set('virtual-hosted-bucket-enabled', True)
+        self.test_config.set(
+            'os-public-hostname', 'rgw.example.com,s3.example.com')
+        self.utils.listen_port.return_value = 443
+        mock_apache_ssl_context.return_value = {
+            'namespace': 'ceph-radosgw',
+            'endpoints': [
+                ('10.0.0.10', '10.0.0.10', 443, 80),
+                ('10.0.0.10', 'rgw.example.com,s3.example.com', 443, 80),
+            ],
+            'ext_ports': [443],
+        }
+
+        ctxt = context.ApacheSSLContext()()
+
+        self.assertEqual(
+            [
+                {
+                    'address': '10.0.0.10',
+                    'endpoint': '10.0.0.10',
+                    'cert_cn': '10.0.0.10',
+                    'aliases': [],
+                    'ext': 443,
+                    'int': 80,
+                },
+                {
+                    'address': '10.0.0.10',
+                    'endpoint': 'rgw.example.com',
+                    'cert_cn': 'rgw.example.com',
+                    'aliases': ['*.rgw.example.com'],
+                    'ext': 443,
+                    'int': 80,
+                },
+                {
+                    'address': '10.0.0.10',
+                    'endpoint': 's3.example.com',
+                    'cert_cn': 's3.example.com',
+                    'aliases': ['*.s3.example.com'],
+                    'ext': 443,
+                    'int': 80,
+                },
+            ],
+            ctxt['endpoints'],
+        )
+
+    @patch('ceph_radosgw_context.context.ApacheSSLContext.configure_cert')
+    def test_configure_cert_expands_public_hostnames(
+            self, mock_configure_cert):
+        self.test_config.set(
+            'os-public-hostname', 'rgw.example.com, s3.example.com,')
+        ssl_context = context.ApacheSSLContext()
+
+        ssl_context.configure_cert('rgw.example.com,s3.example.com')
+
+        self.assertEqual(
+            [call('rgw.example.com'), call('s3.example.com')],
+            mock_configure_cert.call_args_list,
+        )
+
+    @patch('ceph_radosgw_context.context.ApacheSSLContext.configure_cert')
+    def test_configure_cert_preserves_other_cns(self, mock_configure_cert):
+        self.test_config.set(
+            'os-public-hostname', 'rgw.example.com,s3.example.com')
+
+        context.ApacheSSLContext().configure_cert('10.0.0.10')
+
+        mock_configure_cert.assert_called_once_with('10.0.0.10')
+
+    @patch('charmhelpers.contrib.openstack.context.config')
+    def test_certificate_relation_takes_precedence_over_static_cert(
+            self, config):
+        self.test_config.set('ssl_cert', 'certificate')
+        self.test_config.set('ssl_key', 'private-key')
+        self.test_config.set('virtual-hosted-bucket-enabled', True)
+        self.test_config.set(
+            'os-public-hostname', 'rgw.example.com,s3.example.com')
+        self.test_config.set('haproxy-enable-proxy-protocol', False)
+        config.side_effect = self.test_config.get
+        self.utils.listen_port.return_value = 443
+
+        base_context = context.context.ApacheSSLContext
+        with patch.object(context.context, 'https', return_value=True), \
+                patch.object(context.context, 'relation_ids',
+                             return_value=['certificates:1']), \
+                patch.object(context.context, 'related_units',
+                             return_value=['vault/0']), \
+                patch.object(base_context, 'enable_modules'), \
+                patch.object(base_context, 'get_network_addresses',
+                             return_value=[(
+                                 '10.0.0.10',
+                                 'rgw.example.com,s3.example.com',
+                             )]), \
+                patch.object(context.context, 'determine_apache_port',
+                             return_value=443), \
+                patch.object(context.context, 'determine_api_port',
+                             return_value=80), \
+                patch.object(context.ApacheSSLContext,
+                             'configure_cert') as mock_configure_cert:
+            context.ApacheSSLContext()()
+
+        mock_configure_cert.assert_not_called()
