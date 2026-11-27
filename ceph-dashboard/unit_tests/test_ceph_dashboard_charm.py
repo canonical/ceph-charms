@@ -168,6 +168,10 @@ class TestCephDashboardCharmBase(CharmTestCase):
 
     def setUp(self):
         super().setUp(charm, self.PATCHES)
+        wait = patch.object(charm.tenacity, 'wait_fixed',
+                            return_value=charm.tenacity.wait_none())
+        wait.start()
+        self.addCleanup(wait.stop)
         self.harness = self.get_harness()
 
         self.socket.gethostname.return_value = 'server1'
@@ -329,7 +333,35 @@ class TestCephDashboardCharmBase(CharmTestCase):
                 self.socket.create_connection.assert_called_with(
                     (host, port), timeout=5)
         self.subprocess.check_output.assert_called_with(
-            ['ceph', 'mgr', 'services', '--format=json'])
+            ['ceph', 'mgr', 'services', '--format=json'], timeout=5)
+
+    def test_dashboard_probe_follows_manager_failover(self):
+        self.harness.begin()
+        self.subprocess.check_output.side_effect = [
+            b'{"dashboard": "https://10.0.0.20:443/"}',
+            b'{"dashboard": "https://10.0.0.21:443/"}',
+        ]
+
+        def connect(address, timeout):
+            if address == ('10.0.0.20', 443):
+                raise ConnectionRefusedError
+            return MagicMock()
+
+        self.socket.create_connection.side_effect = connect
+        self.assertTrue(self.harness.charm._check_dashboard_responding())
+        self.assertEqual(self.socket.create_connection.call_args_list, [
+            call(('10.0.0.20', 443), timeout=5),
+            call(('10.0.0.21', 443), timeout=5),
+        ])
+
+    def test_dashboard_probe_waits_for_advertised_endpoint(self):
+        self.harness.begin()
+        self.subprocess.check_output.side_effect = [
+            b'{}', b'{"dashboard": "https://10.0.0.20:443/"}',
+        ]
+        self.assertTrue(self.harness.charm._check_dashboard_responding())
+        self.socket.create_connection.assert_called_once_with(
+            ('10.0.0.20', 443), timeout=5)
 
     def test_dashboard_endpoint_unavailable(self):
         self.harness.begin()
@@ -343,9 +375,14 @@ class TestCephDashboardCharmBase(CharmTestCase):
 
     def test_dashboard_endpoint_command_failure(self):
         self.harness.begin()
-        self.subprocess.check_output.side_effect = (
-            subprocess.CalledProcessError(1, ['ceph', 'mgr', 'services']))
-        self.assertFalse(self.harness.charm._check_dashboard_responding())
+        command = ['ceph', 'mgr', 'services', '--format=json']
+        for error in (subprocess.CalledProcessError(1, command),
+                      subprocess.TimeoutExpired(command, 5)):
+            with self.subTest(error=error):
+                self.subprocess.check_output.side_effect = error
+                self.assertFalse(
+                    self.harness.charm._check_dashboard_responding())
+        self.socket.create_connection.assert_not_called()
 
     def test_check_dashboard(self):
         self.ceph_utils.is_dashboard_enabled.return_value = True

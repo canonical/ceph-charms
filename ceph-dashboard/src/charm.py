@@ -15,7 +15,7 @@ import socket
 import string
 import subprocess
 import tempfile
-from subprocess import CalledProcessError
+from subprocess import CalledProcessError, TimeoutExpired
 from pathlib import Path
 from typing import List, Tuple, Union
 from urllib.parse import urlparse
@@ -166,12 +166,13 @@ class CephDashboardCharm(ops_openstack.core.OSBaseCharm):
         """Return the active dashboard host and port advertised by Ceph."""
         try:
             services = json.loads(subprocess.check_output(
-                ['ceph', 'mgr', 'services', '--format=json']))
+                ['ceph', 'mgr', 'services', '--format=json'], timeout=5))
             endpoint = urlparse(services['dashboard'])
             if (endpoint.scheme in ('http', 'https') and endpoint.hostname
                     and endpoint.port):
                 return endpoint.hostname, endpoint.port
-        except (CalledProcessError, OSError, KeyError, TypeError, ValueError):
+        except (CalledProcessError, TimeoutExpired, OSError,
+                KeyError, TypeError, ValueError):
             logger.debug('Dashboard endpoint is not available', exc_info=True)
         return None
 
@@ -275,18 +276,20 @@ class CephDashboardCharm(ops_openstack.core.OSBaseCharm):
 
     def _check_dashboard_responding(self) -> bool:
         """Check the active dashboard's advertised port is open."""
-        endpoint = self._get_dashboard_endpoint()
-        if endpoint is None:
-            return False
-
         @tenacity.retry(wait=tenacity.wait_fixed(2),
-                        stop=tenacity.stop_after_attempt(30), reraise=True)
-        def _check_port(ip, port):
-            with socket.create_connection((ip, port), timeout=5):
+                        stop=(tenacity.stop_after_attempt(30)
+                              | tenacity.stop_after_delay(60)),
+                        retry=tenacity.retry_if_exception_type(OSError),
+                        reraise=True)
+        def _probe_dashboard():
+            endpoint = self._get_dashboard_endpoint()
+            if endpoint is None:
+                raise ConnectionError('Dashboard endpoint is not available')
+            with socket.create_connection(endpoint, timeout=5):
                 pass
 
         try:
-            _check_port(*endpoint)
+            _probe_dashboard()
             return True
         except OSError:
             return False
