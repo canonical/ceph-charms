@@ -139,9 +139,6 @@ class CephDashboardCharm(ops_openstack.core.OSBaseCharm):
         self.framework.observe(
             self.ingress.on.lb_configured, self._configure_dashboard
         )
-        self.framework.observe(
-            self.on.update_status, self._request_loadbalancer
-        )
 
         # Certificates Relation
         self.ca_client = ca_client.CAClient(self, "certificates")
@@ -178,20 +175,13 @@ class CephDashboardCharm(ops_openstack.core.OSBaseCharm):
             logger.debug('Dashboard endpoint is not available', exc_info=True)
         return None
 
-    def _request_loadbalancer(self, event) -> None:
-        """Register the advertised backend, keeping the frontend unchanged."""
-        if not self.ingress.relations:
-            return
-        endpoint = self._get_dashboard_endpoint()
-        if endpoint is None:
-            event.defer()
-            return
-        host, port = endpoint
+    def _request_loadbalancer(self, _event) -> None:
+        """Send request to create loadbalancer"""
         self.ingress.request_loadbalancer(
             self.LB_SERVICE_NAME,
             self.TLS_PORT,
-            port,
-            host,
+            self.TLS_PORT,
+            self._get_bind_ip(),
             'http',
         )
 

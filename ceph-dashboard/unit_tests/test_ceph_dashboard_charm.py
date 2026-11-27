@@ -275,8 +275,47 @@ class TestCephDashboardCharmBase(CharmTestCase):
             rel_data['cert_requests'],
             '{"server1.local": {"sans": ["10.0.0.10", "server1"]}}')
 
+    def test_loadbalancer_bootstraps_tls_without_dashboard_endpoint(self):
+        self.subprocess.check_output.return_value = b'{}'
+        self.harness.begin()
+        self.harness.set_leader(True)
+        lb = self.harness.add_relation('loadbalancer', 'loadbalancer')
+        self.harness.add_relation_unit(lb, 'loadbalancer/0')
+        certificates = self.harness.add_relation('certificates', 'vault')
+        self.harness.add_relation_unit(certificates, 'vault/0')
+        self.harness.update_relation_data(
+            certificates, 'vault/0', {'ingress-address': '10.0.0.3'})
+        app_data = self.harness.get_relation_data(lb, 'ceph-dashboard')
+        unit_data = self.harness.get_relation_data(lb, 'ceph-dashboard/0')
+        self.assertIn('endpoints', app_data)
+        self.assertEqual(json.loads(app_data['endpoints'])[0]['frontend-port'],
+                         8443)
+        self.assertEqual(json.loads(unit_data['endpoints']), [{
+            'service-name': 'ceph-dashboard',
+            'backend-ip': '10.0.0.10',
+            'backend-port': 8443,
+        }])
+        cert_data = self.harness.get_relation_data(certificates,
+                                                   'ceph-dashboard/0')
+        self.assertNotIn('cert_requests', cert_data)
+
+        self.harness.update_relation_data(lb, 'loadbalancer', {
+            'frontends': json.dumps({
+                'ceph-dashboard': {'public': {'ip': ['10.0.0.50']}},
+            }),
+        })
+        self.harness.charm.framework.reemit()
+        request = json.loads(cert_data['cert_requests'])
+        self.assertIn('10.0.0.50', request['server1.local']['sans'])
+
+        self.subprocess.check_output.return_value = (
+            b'{"dashboard": "https://10.0.0.20:443/"}')
+        with patch.object(self.harness.charm.ingress,
+                          'request_loadbalancer') as request_loadbalancer:
+            self.harness.charm.on.update_status.emit()
+            request_loadbalancer.assert_not_called()
+
     def test_dashboard_advertised_endpoint(self):
-        self.harness.add_relation('loadbalancer', 'loadbalancer')
         self.harness.begin()
         for url, host, port in [
                 ('https://10.0.0.20:443/', '10.0.0.20', 443),
@@ -289,16 +328,10 @@ class TestCephDashboardCharmBase(CharmTestCase):
                     self.harness.charm._check_dashboard_responding())
                 self.socket.create_connection.assert_called_with(
                     (host, port), timeout=5)
-                with patch.object(self.harness.charm.ingress,
-                                  'request_loadbalancer') as request:
-                    self.harness.charm.on.update_status.emit()
-                    request.assert_called_once_with(
-                        'ceph-dashboard', 8443, port, host, 'http')
         self.subprocess.check_output.assert_called_with(
             ['ceph', 'mgr', 'services', '--format=json'])
 
     def test_dashboard_endpoint_unavailable(self):
-        self.harness.add_relation('loadbalancer', 'loadbalancer')
         self.harness.begin()
         for output in [b'{}', b'not json', b'{"dashboard": "https://host/"}',
                        b'{"dashboard": "https://host:bad/"}']:
@@ -306,23 +339,13 @@ class TestCephDashboardCharmBase(CharmTestCase):
                 self.subprocess.check_output.return_value = output
                 self.assertFalse(
                     self.harness.charm._check_dashboard_responding())
-                event = MagicMock()
-                with patch.object(self.harness.charm.ingress,
-                                  'request_loadbalancer') as request:
-                    self.harness.charm._request_loadbalancer(event)
-                    request.assert_not_called()
-                event.defer.assert_called_once_with()
         self.socket.create_connection.assert_not_called()
 
     def test_dashboard_endpoint_command_failure(self):
-        self.harness.add_relation('loadbalancer', 'loadbalancer')
         self.harness.begin()
         self.subprocess.check_output.side_effect = (
             subprocess.CalledProcessError(1, ['ceph', 'mgr', 'services']))
         self.assertFalse(self.harness.charm._check_dashboard_responding())
-        event = MagicMock()
-        self.harness.charm._request_loadbalancer(event)
-        event.defer.assert_called_once_with()
 
     def test_check_dashboard(self):
         self.ceph_utils.is_dashboard_enabled.return_value = True
