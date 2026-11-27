@@ -176,6 +176,7 @@ def main():
         # Stock tests must not compare these packages against candidate hashes.
         stock.pop("image_sha256", None)
         stock.pop("modules_sha256", None)
+        stock.pop("kernel_source", None)
         # Save before reboot so an interrupted switch still has an explicit
         # record.
         args.output.write_text(json.dumps(stock, indent=2) + "\n")

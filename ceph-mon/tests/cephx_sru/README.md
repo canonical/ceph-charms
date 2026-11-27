@@ -8,7 +8,28 @@ Run all seven cases in order on disposable labs for https://bugs.launchpad.net/u
 
 Use an Ubuntu 24.04 amd64 host with Python 3.12, Juju 3.6, and initialized local LXD with VM support in its `default` project. Allow 16 GiB RAM, 88 GiB root disks, and two 8 GiB OSD volumes for one cluster, plus controller/build resources. Guests need access to Ubuntu archives, Charmhub, and the Ceph PPA. The sequence destroys each completed cluster before creating the next to limit memory use.
 
-Export the inputs below as absolute paths where applicable. Expected digests must come from the chosen build's record, not arbitrary files on disk. Keep the candidate source revision fixed: changing it requires rebuilt kernel/diagnostic artifacts, new digests, and a new `RUN`. Old results apply only to the old artifacts.
+Choose either the proposed archive kernel or local candidate artifacts for cases 01–05. In this guide and the case READMEs, “candidate” and `CANDIDATE_ENV` mean the kernel under test, including a proposed kernel. Keep its version and source revision fixed: changing them requires a new `RUN` and rebuilt diagnostic artifacts. Old results apply only to the old artifacts.
+
+### Proposed kernel
+
+The [verification request](https://bugs.launchpad.net/ubuntu/+source/linux/+bug/2171558/comments/2) names `linux/6.8.0-152.152`. This build is published in the kernel team's [proposed2 PPA](https://launchpad.net/~canonical-kernel-team/+archive/ubuntu/proposed2), the proposed archive for its second SRU stream, rather than Ubuntu's `noble-proposed` pocket. Select the exact version and source:
+
+```bash
+KERNEL_ARGS=(
+  --proposed-version 6.8.0-152.152
+  --proposed-source ppa:canonical-kernel-team/proposed2
+)
+export STOCK_RELEASE=6.8.0-147-generic
+export STOCK_VERSION=6.8.0-147.147
+```
+
+Setup enables the selected authenticated archive only on the dedicated amd64 client, pins all unrelated packages from that archive out, and installs `linux-image-6.8.0-152-generic` and `linux-modules-6.8.0-152-generic` at that exact version. It checks archive provenance, installed files, and Ceph module ownership, and records the version, `kernel_source`, and `SRU_KERNEL_KIND=proposed`; archive package SHA-256 values appear in the setup output. An unavailable version fails rather than substituting another kernel or archive. For builds published in Ubuntu's primary proposed pocket, omit `--proposed-source` or specify `noble-proposed`. Do not combine `--proposed-version` with local artifact arguments.
+
+The stock values above are an example: the matching pre-backport image and modules must already be installed in your client image. A newer image containing only fixed kernels cannot provide case 01's negative control.
+
+### Local candidate kernel
+
+Alternatively, export absolute artifact paths and expected digests from the chosen build's record, not arbitrary files on disk:
 
 | Variable | Required value |
 | --- | --- |
@@ -27,18 +48,21 @@ export IMAGE_SHA256=a21a38cc7957ebaa05f9a5a072a95e899367256d013cf84f8b0b37518c49
 export MODULES_SHA256=b2399c50bf1a72e8102856b5fc10933fb31f7207db8d38d7ded9f004555575cc
 export STOCK_RELEASE=6.8.0-147-generic
 export STOCK_VERSION=6.8.0-147.147
+KERNEL_ARGS=(
+  --image "$IMAGE" --modules "$MODULES"
+  --image-sha256 "$IMAGE_SHA256" --modules-sha256 "$MODULES_SHA256"
+)
 ```
 
-The paths and digests above come from that build's `artifacts.json`; they are a concrete local example, not permanent defaults. If using another build or host, replace them together and check the installed stock version. The next block sets the controller, kernel repository, model names, and diagnostic build directory; change `RUN=review1` to an unused name before each new run.
+The paths and digests above come from that build's `artifacts.json`; they are a concrete local example, not permanent defaults. If using another build or host, replace them together and check the installed stock version.
 
-Start from the repository root. Choose an unused `RUN` and set `KERNEL_REPO` to the repository containing the committed candidate source. Setup refuses existing model names and output directories. Stop on any failure.
+### Common host setup
+
+Start from the repository root. Choose an unused `RUN` and set `KERNEL_REPO` to the repository containing the committed source matching the selected kernel. For proposed verification, check out the Ubuntu source tag `Ubuntu-6.8.0-152.152` there before building cases 06–07; do not reuse the earlier candidate's diagnostic binaries. Setup refuses existing model names and output directories. Stop on any failure.
 
 ```bash
 set -euo pipefail
-: "${IMAGE:?Export the candidate image package path}"
-: "${MODULES:?Export the matching modules package path}"
-: "${IMAGE_SHA256:?Export the expected image digest}"
-: "${MODULES_SHA256:?Export the expected modules digest}"
+: "${KERNEL_ARGS:?Select proposed or local candidate arguments above}"
 : "${STOCK_RELEASE:?Export the installed pre-backport stock release}"
 : "${STOCK_VERSION:?Export its exact Ubuntu package version}"
 export CONTROLLER=cephx-rbd-controller
@@ -69,12 +93,11 @@ fi
 
 ## Deploy the mixed-key cluster
 
-Setup pins Ceph `19.2.6-0ubuntu0.24.04.1` from `ppa:johnramsden/noble-caracal-ceph-squid-sru`, prepares storage, and boots the client into the candidate kernel. Both legacy `aes` and `aes256k` keys are allowed. Only the client VM has Secure Boot disabled; the host kernel is unchanged.
+Setup pins Ceph `19.2.6-0ubuntu0.24.04.2` from `ppa:johnramsden/noble-caracal-ceph-squid-sru`, prepares storage, and boots the client into the selected kernel. Both legacy `aes` and `aes256k` keys are allowed. Secure Boot is disabled only on the disposable client VM for both kernel sources: case 04 needs dynamic-debug access, which kernel lockdown blocks even with a signed proposed image. The host kernel is unchanged.
 
 ```bash
 python setup_lab.py --controller "$CONTROLLER" --model "$FRESH_MODEL" \
-  --image "$IMAGE" --modules "$MODULES" \
-  --image-sha256 "$IMAGE_SHA256" --modules-sha256 "$MODULES_SHA256"
+  "${KERNEL_ARGS[@]}"
 export CANDIDATE_ENV="$HOME/cephx-sru-labs/${CONTROLLER}-${FRESH_MODEL}/environment.json"
 export STOCK_ENV="${CANDIDATE_ENV%.json}-stock.json"
 export SRU_ENVIRONMENT="$CANDIDATE_ENV"
@@ -146,8 +169,7 @@ Save the output and environment record. Destroy the completed fresh lab **and al
 ```bash
 juju destroy-model "$CONTROLLER:$FRESH_MODEL" --destroy-storage
 python setup_lab.py --controller "$CONTROLLER" --model "$UPGRADE_MODEL" \
-  --image "$IMAGE" --modules "$MODULES" \
-  --image-sha256 "$IMAGE_SHA256" --modules-sha256 "$MODULES_SHA256" \
+  "${KERNEL_ARGS[@]}" \
   --ceph-version 19.2.3-0ubuntu0.24.04.3 --ceph-source distro
 export SRU_ENVIRONMENT="$HOME/cephx-sru-labs/${CONTROLLER}-${UPGRADE_MODEL}/environment.json"
 python 05_enforced_policy/setup_policy.py \
@@ -199,7 +221,7 @@ Every setup/build command must exit zero. Every full unittest invocation must ex
 | 06 | 1 test |
 | 07 | 1 test |
 
-Retain terminal output, all environment records under `~/cephx-sru-labs/`, and both kernel artifact manifests. Each case README describes its required evidence. Version/module checks are not exact loaded-binary attestation: use the intended final candidate artifacts for submission. Package pins do not freeze all archive dependencies.
+Retain terminal output, all environment records under `~/cephx-sru-labs/`, and the diagnostic kernel artifact manifests (plus local candidate manifests when applicable). Each case README describes its required evidence. Version/module checks are not exact loaded-binary attestation: use the intended final candidate or proposed packages for submission. Package pins do not freeze all archive dependencies.
 
 ## Finish or diagnose a failure
 

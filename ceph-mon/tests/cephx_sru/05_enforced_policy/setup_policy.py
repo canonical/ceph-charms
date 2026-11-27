@@ -290,16 +290,23 @@ apt-get install -y --no-install-recommends --no-remove {packages}
         # service keys avoids waiting for expiry only in this disposable lab.
         ceph('auth', 'wipe-rotating-service-keys')
         ready()
-        checks = json.loads(ceph('health', 'detail', '-f', 'json'))['checks']
-        for check in (
+        # Monitor health can lag behind the committed service-key wipe.
+        insecure_checks = {
             'AUTH_INSECURE_SERVICE_KEY_TYPE',
             'AUTH_INSECURE_SERVICE_TICKETS',
             'AUTH_INSECURE_ROTATING_SERVICE_KEY_TYPE',
-        ):
-            if check in checks:
-                raise RuntimeError(
-                    'Unresolved authentication health check: ' + check
-                )
+        }
+        deadline = time.monotonic() + 300
+        health = {}
+        while time.monotonic() < deadline:
+            health = json.loads(ceph('health', 'detail', '-f', 'json'))
+            if not insecure_checks.intersection(health['checks']):
+                return
+            time.sleep(3)
+        raise RuntimeError(
+            'Unresolved authentication health after service-key rotation: '
+            + json.dumps(health)
+        )
 
     def rotate_credentials(locations, daemon_names, monmap, mds_gids):
         """Hand over monitor, daemon and administrator credentials in order."""

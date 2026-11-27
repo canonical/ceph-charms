@@ -23,7 +23,7 @@ from zaza import model
 from helpers import local, pgs_active_clean, remote
 
 HERE = Path(__file__).resolve().parent
-VERSION = "19.2.6-0ubuntu0.24.04.1"
+VERSION = "19.2.6-0ubuntu0.24.04.2"
 SOURCE = "ppa:johnramsden/noble-caracal-ceph-squid-sru"
 
 
@@ -137,35 +137,28 @@ def copy_admin_files(target):
             )
 
 
-def main(arguments=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--controller", required=True)
-    parser.add_argument(
-        "--model", required=True, help="A new, disposable model"
+def kernel_packages(parser, args):
+    """Select an exact proposed build or validate local candidate artifacts."""
+    artifacts = (
+        args.image, args.modules, args.image_sha256, args.modules_sha256
     )
-    parser.add_argument("--image", required=True, type=Path)
-    parser.add_argument("--modules", required=True, type=Path)
-    parser.add_argument("--image-sha256", required=True)
-    parser.add_argument("--modules-sha256", required=True)
-    parser.add_argument("--ceph-version", default=VERSION)
-    parser.add_argument("--ceph-source", default=SOURCE)
-    args = parser.parse_args(arguments)
-    if args.ceph_version not in (VERSION, "19.2.3-0ubuntu0.24.04.3"):
-        parser.error(
-            "Only the pinned SRU and pre-fix Squid versions are supported"
+    if args.proposed_version is not None:
+        if any(value is not None for value in artifacts):
+            parser.error(
+                "--proposed-version cannot be combined with artifacts"
+            )
+        match = re.fullmatch(
+            r"6\.8\.0-([0-9]+)\.[0-9]+", args.proposed_version
         )
-    if args.ceph_source not in (SOURCE, "distro"):
+        if not match:
+            parser.error(
+                "--proposed-version requires an exact Noble GA version"
+            )
+        return f"6.8.0-{match[1]}-generic", args.proposed_version
+    if not all(artifacts):
         parser.error(
-            "Only the pinned SRU PPA or Ubuntu distro source is supported"
-        )
-    for name in (args.controller, args.model):
-        if not re.fullmatch(r"[a-z][a-z0-9-]*", name):
-            parser.error("Controller and model must be simple lowercase names")
-    target = f"{args.controller}:{args.model}"
-    output = Path.home() / "cephx-sru-labs" / f"{args.controller}-{args.model}"
-    if output.exists():
-        parser.error(
-            f"Output already exists: {output}; choose a fresh model name"
+            "Supply --proposed-version or all of --image, --modules, "
+            "--image-sha256 and --modules-sha256"
         )
 
     # Verify the supplied pair before creating a model or changing any guest.
@@ -211,6 +204,129 @@ def main(arguments=None):
         or image_arch != "amd64"
     ):
         parser.error("Supply matching amd64 kernel image and modules packages")
+    return release, image_version
+
+
+def install_proposed(guest, release, version, source):
+    """Install only the pinned pair from the selected proposed archive."""
+    if source == "noble-proposed":
+        origin, pocket = "Ubuntu", "noble-proposed"
+        keyring = "/usr/share/keyrings/ubuntu-archive-keyring.gpg"
+        archive = "http://archive.ubuntu.com/ubuntu"
+        repository = f"""
+cat > /etc/apt/sources.list.d/cephx-sru-proposed.list <<'EOF'
+deb [arch=amd64 signed-by={keyring}] {archive} noble-proposed main
+EOF
+"""
+    else:
+        origin, pocket = "LP-PPA-canonical-kernel-team-proposed2", "noble"
+        repository = f"add-apt-repository --no-update -y {source}"
+    guest(
+        "ubuntu/0",
+        f"""
+export DEBIAN_FRONTEND=noninteractive
+apt-get install -y --no-install-recommends --no-remove python3-apt
+{repository}
+cat > /etc/apt/preferences.d/cephx-sru-proposed <<'EOF'
+Package: linux-image-{release} linux-modules-{release}
+Pin: release o={origin},a={pocket}
+Pin-Priority: 500
+
+Package: *
+Pin: release o={origin},a={pocket}
+Pin-Priority: -1
+EOF
+apt-get update
+python3 - {shlex.quote(release)} {shlex.quote(version)} <<'PY'
+import apt
+import pathlib
+import subprocess
+import sys
+
+release, version = sys.argv[1:]
+packages = {{
+    f"linux-image-{{release}}": "linux-signed",
+    f"linux-modules-{{release}}": "linux",
+}}
+cache = apt.Cache()
+for name, source in packages.items():
+    package = cache[name].versions[version]
+    assert package.architecture == "amd64", f"Wrong architecture: {{name}}"
+    assert package.source_name == source, f"Unexpected source for {{name}}"
+    assert any(
+        origin.trusted and origin.origin == {origin!r}
+        and origin.archive == {pocket!r} and origin.component == "main"
+        for origin in package.origins
+    ), f"{{name}}={{version}} has no trusted {source} provenance"
+    print(f"Proposed package: {{name}}={{version}}; archive={source}; "
+          f"source={{source}}; sha256={{package.record['SHA256']}}",
+          flush=True)
+subprocess.run(
+    ["apt-get", "install", "-y", "--no-install-recommends", "--no-remove"]
+    + [f"{{name}}={{version}}" for name in packages], check=True)
+cache = apt.Cache()
+for name in packages:
+    assert cache[name].installed.version == version, f"Wrong version: {{name}}"
+    verification = subprocess.check_output(
+        ["dpkg", "--verify", name], text=True)
+    assert not verification.strip(), (
+        f"Installed {{name}} differs from the package: {{verification}}")
+modules = set(pathlib.Path(path).resolve() for path in subprocess.check_output(
+    ["dpkg-query", "-L", f"linux-modules-{{release}}"],
+    text=True).splitlines())
+for module in ("rbd", "ceph", "libceph"):
+    path = pathlib.Path(subprocess.check_output(
+        ["modinfo", "-k", release, "-n", module], text=True).strip()).resolve()
+    assert path in modules, (
+        f"{{module}} is not from the proposed modules package")
+PY
+""",
+    )
+
+
+def main(arguments=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--controller", required=True)
+    parser.add_argument(
+        "--model", required=True, help="A new, disposable model"
+    )
+    parser.add_argument(
+        "--proposed-version",
+        help="Exact proposed Noble GA kernel version, e.g. 6.8.0-152.152",
+    )
+    parser.add_argument(
+        "--proposed-source",
+        choices=("noble-proposed", "ppa:canonical-kernel-team/proposed2"),
+        help="Proposed archive (default: noble-proposed); requires a version",
+    )
+    parser.add_argument("--image", type=Path)
+    parser.add_argument("--modules", type=Path)
+    parser.add_argument("--image-sha256")
+    parser.add_argument("--modules-sha256")
+    parser.add_argument("--ceph-version", default=VERSION)
+    parser.add_argument("--ceph-source", default=SOURCE)
+    args = parser.parse_args(arguments)
+    if args.proposed_source and args.proposed_version is None:
+        parser.error("--proposed-source requires --proposed-version")
+    args.proposed_source = args.proposed_source or "noble-proposed"
+    if args.ceph_version not in (VERSION, "19.2.3-0ubuntu0.24.04.3"):
+        parser.error(
+            "Only the pinned SRU and pre-fix Squid versions are supported"
+        )
+    if args.ceph_source not in (SOURCE, "distro"):
+        parser.error(
+            "Only the pinned SRU PPA or Ubuntu distro source is supported"
+        )
+    for name in (args.controller, args.model):
+        if not re.fullmatch(r"[a-z][a-z0-9-]*", name):
+            parser.error("Controller and model must be simple lowercase names")
+    target = f"{args.controller}:{args.model}"
+    output = Path.home() / "cephx-sru-labs" / f"{args.controller}-{args.model}"
+    if output.exists():
+        parser.error(
+            f"Output already exists: {output}; choose a fresh model name"
+        )
+    release, image_version = kernel_packages(parser, args)
 
     zaza.sync_wrapper(create_and_deploy, timeout=900)(
         args.controller,
@@ -307,32 +423,40 @@ rbd pool init sru-rbd
     )
     copy_admin_files(target)
 
-    # Only the dedicated client receives the candidate packages.
-    for path, filename in (
-        (args.image, "image.deb"),
-        (args.modules, "modules.deb"),
-    ):
-        model.scp_to_unit(
+    # Only the dedicated client receives the selected kernel packages.
+    if args.proposed_version is not None:
+        install_proposed(guest, release, image_version, args.proposed_source)
+    else:
+        for path, filename in (
+            (args.image, "image.deb"),
+            (args.modules, "modules.deb"),
+        ):
+            model.scp_to_unit(
+                "ubuntu/0",
+                str(path.resolve()),
+                f"/home/ubuntu/{filename}",
+                model_name=target,
+            )
+        guest(
             "ubuntu/0",
-            str(path.resolve()),
-            f"/home/ubuntu/{filename}",
-            model_name=target,
+            """
+export DEBIAN_FRONTEND=noninteractive
+apt-get install -y --no-install-recommends --no-remove \\
+  /home/ubuntu/image.deb /home/ubuntu/modules.deb
+""",
         )
     grub_entry = f"Advanced options for Ubuntu>Ubuntu, with Linux {release}"
     guest(
         "ubuntu/0",
         f"""
-export DEBIAN_FRONTEND=noninteractive
-apt-get install -y --no-install-recommends --no-remove \\
-  /home/ubuntu/image.deb /home/ubuntu/modules.deb
 printf '%s\\n' 'GRUB_DEFAULT="{grub_entry}"' \\
   > /etc/default/grub.d/99-cephx-sru.cfg
 update-grub
 """,
     )
     status = model.get_status(model_name=target)
-    # Unsigned candidates need Secure Boot disabled on this VM, never on the
-    # host.
+    # Case 04 needs dynamic debug even with signed proposed kernels.
+    # Disable Secure Boot only on this disposable VM, never on the host.
     machine = status.applications["ubuntu"]["units"]["ubuntu/0"]["machine"]
     instance = status.machines[machine]["instance-id"]
     local(
@@ -377,7 +501,7 @@ update-grub
         time.sleep(3)
     else:
         raise RuntimeError(
-            "Client did not boot the candidate kernel within 300 seconds"
+            "Client did not boot the selected kernel within 300 seconds"
         )
 
     # The new model is dedicated to this run: wait for its pools and
@@ -413,8 +537,17 @@ update-grub
                 "SRU_DEPLOYED_CEPH_PACKAGE": args.ceph_version,
                 "SRU_DEPLOYED_CEPH_SOURCE": args.ceph_source,
                 "kernel_package": image_version,
-                "image_sha256": args.image_sha256,
-                "modules_sha256": args.modules_sha256,
+                "SRU_KERNEL_KIND": (
+                    "proposed" if args.proposed_version is not None
+                    else "candidate"
+                ),
+                **(
+                    {"kernel_source": args.proposed_source}
+                    if args.proposed_version is not None else {
+                        "image_sha256": args.image_sha256,
+                        "modules_sha256": args.modules_sha256,
+                    }
+                ),
             },
             indent=2,
         )

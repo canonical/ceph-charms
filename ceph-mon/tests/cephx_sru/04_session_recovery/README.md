@@ -12,7 +12,7 @@ Use the execution guide's shell and variables, from `ceph-mon/tests/cephx_sru` o
 
 ## Prerequisites
 
-The cluster must have exactly two OSDs, one active MDS for the recorded filesystem, and all placement groups active+clean. The candidate needs mounted debugfs, `CONFIG_DYNAMIC_DEBUG`, and readable kernel journal messages from `libceph`'s `process_one_ticket` sites: `expires=%llu renew_after=` and `got ticket service %d`. Missing instrumentation or readiness is a failure, not a skip.
+The cluster must have exactly two OSDs, one active MDS for the recorded filesystem, and all placement groups active+clean. The candidate needs mounted debugfs, `CONFIG_DYNAMIC_DEBUG`, and readable kernel journal messages from `libceph`'s `process_one_ticket` sites: `expires=%llu renew_after=` and `got ticket service %d`. Setup disables Secure Boot on the disposable client because kernel lockdown otherwise blocks dynamic-debug access, including on signed proposed kernels. Missing instrumentation or readiness is a failure, not a skip.
 
 ## Evidence
 

@@ -2,6 +2,8 @@
 
 Follow the [execution guide](../README.md#01-stock-kernel-control) to switch the dedicated client to stock, run the four controls, and restore the candidate. The cluster stays mixed-key throughout: this isolates a kernel limitation from server-side policy.
 
+Here “candidate” includes a kernel installed with `--proposed-version`. The same stock/restore sequence returns to the version recorded by `setup_lab.py`; proposed is not a stock negative control.
+
 ## Run order
 
 Use the full commands and variables in the execution guide, from `ceph-mon/tests/cephx_sru` on the host:

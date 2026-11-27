@@ -6,7 +6,7 @@ cloudinit-userdata: |
       permissions: '0644'
       content: |
         Package: src:ceph:any
-        Pin: version 19.2.6-0ubuntu0.24.04.1
+        Pin: version 19.2.6-0ubuntu0.24.04.2
         Pin-Priority: 1001
 
         Package: src:ceph:any

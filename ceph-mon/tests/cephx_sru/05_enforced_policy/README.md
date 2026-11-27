@@ -15,7 +15,7 @@ Use the full commands and variables in the execution guide, from `ceph-mon/tests
 
 ## Preparation
 
-`setup_policy.py` requires a `cephx-sru-*` model and `--disposable`. Fresh preparation verifies the original model package pin and the installed/running Ceph versions. Upgrade preparation requires a real `19.2.3-0ubuntu0.24.04.3` deployment from Ubuntu's archive, upgrades it to `19.2.6-0ubuntu0.24.04.1` from the SRU PPA, and checks the unchanged cluster identity. A cipher toggle on an already-new deployment is not an upgrade. Missing archived packages are setup failures, not substitutions or skips.
+`setup_policy.py` requires a `cephx-sru-*` model and `--disposable`. Fresh preparation verifies the original model package pin and the installed/running Ceph versions. Upgrade preparation requires a real `19.2.3-0ubuntu0.24.04.3` deployment from Ubuntu's archive, upgrades it to `19.2.6-0ubuntu0.24.04.2` from the SRU PPA, and checks the unchanged cluster identity. A cipher toggle on an already-new deployment is not an upgrade. Missing archived packages are setup failures, not substitutions or skips.
 
 Preparation has four local operational boundaries: `prepare_origin()` verifies provenance and performs any package upgrade; `inventory_daemons()` locates the real installed daemon keyrings and records MDS IDs; `rotate_credentials()` owns private staging, recovery access, ordered key handover and daemon restarts; `verify_rotation()` checks the resulting keys and service-key health before staging is removed. The main flow then refreshes the client administrator copy, checks running versions, and records successful preparation.
 
@@ -23,7 +23,7 @@ Preparation leaves both key types allowed while it creates and tests a stronger-
 
 Daemon handover uses `restart`, not `start`: a charm status hook can start a stopped daemon before its new key arrives. Preparation checks new systemd invocation IDs and a newly authenticated, active MDS. Planned restarts clear systemd's start-rate counter. OSD stop and offline label update share one unit execution; tool failures abort preparation.
 
-After successful administrator handover, preparation removes the recovery administrator. Only after identity rotation does it switch the service cipher and wipe rotating service keys, avoiding a wait for old service credentials to expire in this disposable lab. It then checks authentication health and refreshes the client administrator copy. Secret values remain in private files; transfers use Zaza SCP, not action arguments/results.
+After successful administrator handover, preparation removes the recovery administrator. Only after identity rotation does it switch the service cipher and wipe rotating service keys, avoiding a wait for old service credentials to expire in this disposable lab. It then waits up to 300 seconds for the monitor's service-key authentication-health checks to clear and refreshes the client administrator copy. Secret values remain in private files; transfers use Zaza SCP, not action arguments/results.
 
 ## Enforcement and evidence
 
