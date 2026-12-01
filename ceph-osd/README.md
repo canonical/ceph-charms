@@ -61,9 +61,12 @@ Ceph Luminous (or greater) is in use and option `bluestore` is set to 'False'.
 
 The `performance-profile` option requests a CPU resource allocation for the
 OSDs on a unit ('unmanaged', 'performance', 'balanced' or 'minimal'). The
-default value is 'unmanaged', which neither calculates nor applies any
-allocation. The charm allocates logical CPUs through the EPA orchestrator,
-enforces them with per-OSD systemd drop-ins, and automatically rolls affected
+default value is 'unmanaged', which neither calculates nor applies any new
+allocation and does not require EPA on a fresh deployment. Before enabling a
+managed profile, provision a compatible EPA orchestrator with a configured
+general CPU pool on every OSD host. The charm uses EPA to claim logical CPUs;
+it does not install the daemon or manage its pool. The charm enforces those
+claims with per-OSD systemd drop-ins and automatically rolls affected
 OSD restarts across the application's hosts, one host at a time. Under
 'performance' and 'balanced', each OSD also uses a public and cluster network
 address on its own NUMA node when the host has a network interface with its

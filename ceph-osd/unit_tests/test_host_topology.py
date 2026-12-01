@@ -72,7 +72,7 @@ class SysfsTestCase(unittest.TestCase):
     def path(self, *parts):
         return os.path.join(self.root, *parts)
 
-    def add_cpus(self, online, nodes, siblings=None):
+    def add_cpus(self, online, nodes):
         """Populate CPU topology and NUMA node CPU lists."""
         write(self.path('sys/devices/system/cpu/online'), online + '\n')
         for node, cpulist in nodes.items():
@@ -80,12 +80,6 @@ class SysfsTestCase(unittest.TestCase):
                 self.path('sys/devices/system/node/node{}/cpulist'.format(
                     node)),
                 cpulist + '\n')
-        for cpu, sibling_list in (siblings or {}).items():
-            write(
-                self.path(
-                    'sys/devices/system/cpu/cpu{}/topology/'
-                    'thread_siblings_list'.format(cpu)),
-                sibling_list + '\n')
 
     def add_disk(self, name, rotational, numa_node=None, pci='0000:00:1f.2'):
         """Add a block device backed by a PCI device."""
@@ -150,24 +144,6 @@ class SysfsTestCase(unittest.TestCase):
         write(self.path('sys/devices/system/cpu/online'), '0-1\n')
         self.assertEqual(host_topology.numa_nodes(root=self.root),
                          {0: [0, 1]})
-
-    def test_physical_cores_groups_smt_siblings(self):
-        self.add_cpus('0-3', {0: '0-3'},
-                      siblings={0: '0,2', 1: '1,3', 2: '0,2', 3: '1,3'})
-        self.assertEqual(
-            host_topology.physical_cores([0, 1, 2, 3], root=self.root),
-            [[0, 2], [1, 3]])
-
-    def test_physical_cores_without_topology(self):
-        self.assertEqual(host_topology.physical_cores([1, 0], root=self.root),
-                         [[0], [1]])
-
-    def test_physical_cores_restricted_to_candidates(self):
-        self.add_cpus('0-3', {0: '0-3'},
-                      siblings={0: '0,2', 1: '1,3', 2: '0,2', 3: '1,3'})
-        self.assertEqual(
-            host_topology.physical_cores([0, 1], root=self.root),
-            [[0], [1]])
 
     def test_device_is_rotational(self):
         self.add_disk('sda', rotational=True)

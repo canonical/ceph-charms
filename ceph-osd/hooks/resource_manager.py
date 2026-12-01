@@ -41,7 +41,6 @@ from charmhelpers.core.hookenv import (
     config,
     log,
     network_get,
-    resource_get,
     DEBUG,
     ERROR,
     INFO,
@@ -49,7 +48,6 @@ from charmhelpers.core.hookenv import (
 )
 from charmhelpers.core.unitdata import kv
 
-import epa_snap
 import resource_apply
 import resource_rollout
 
@@ -57,9 +55,9 @@ from epa_client import (
     EpaClient,
     EpaError,
     EpaRequestError,
-    claimed_by_others,
-    eligible_cpus,
     allocations_by_service,
+    eligible_cpus,
+    free_cpus_for,
     osd_id_for,
     pool_source,
     service_name_for,
@@ -89,7 +87,6 @@ from resource_profiles import (
     OsdFacts,
     PROFILE_UNMANAGED,
     PROFILES,
-    RESOURCE_CPUS,
     build_plan,
     check_capacity,
     choose_addresses,
@@ -100,12 +97,8 @@ from resource_profiles import (
 )
 
 STATE_KEY = 'resource-alloc.state'
-MANAGED_KEY = 'resource-alloc.epa-charm-managed'
-PENDING_POOL_KEY = 'resource-alloc.epa-pending-pool'
 STATE_VERSION = 1
 AFFINITY_PROTECTION_VERSION = 1
-
-RESOURCE_NAME = 'epa-orchestrator'
 
 ResourceStatus = collections.namedtuple(
     'ResourceStatus', ['blocked', 'message', 'waiting'])
@@ -155,27 +148,6 @@ def configured_overrides():
                 ' '.join(str(exc).split())))
 
 
-def _warn_oversized_overrides(profile, overrides, nodes):
-    """Log overridden CPU counts that exceed a node's share of the pool.
-
-    The charm never offers more than ``epa_snap.MAX_POOL_PERCENT`` of a
-    NUMA node's logical CPUs to EPA, so an OSD asking for more cannot be
-    placed on that node.  This only warns: the planner and the capacity
-    check decide what happens to the request.
-    """
-    cpus = overrides.get(profile, {}).get(RESOURCE_CPUS, {})
-    for tier, count in sorted(cpus.items()):
-        over = [str(node) for node, node_cpus in sorted(nodes.items())
-                if node_cpus and count > epa_snap.pool_cap(node_cpus)]
-        if over:
-            log('performance-profile-resources: {} logical CPUs per {} OSD '
-                'for profile {} exceed {}% of the logical CPUs of NUMA '
-                'node(s) {}'.format(count, tier, profile,
-                                    epa_snap.MAX_POOL_PERCENT,
-                                    ','.join(over)),
-                level=WARNING)
-
-
 def warnings_suppressed():
     """Report whether profile deviation warnings are suppressed."""
     return bool(_config('suppress-profile-warnings', False))
@@ -199,15 +171,6 @@ def _save_state(state):
     database = kv()
     database.set(STATE_KEY, state)
     database.flush()
-
-
-def _epa_charm_managed(value=None):
-    """Get or set whether the charm owns the EPA installation."""
-    database = kv()
-    if value is not None:
-        database.set(MANAGED_KEY, bool(value))
-        database.flush()
-    return bool(database.get(MANAGED_KEY))
 
 
 def _host_address(role):
@@ -753,8 +716,7 @@ def _check_replacement_room(client, service, request, host=None):
     :raises ResourceError: the target has too few logical CPUs free
     """
     listing = client.list_allocations()
-    free = set(eligible_cpus(listing))
-    free.difference_update(claimed_by_others(listing, (service,)))
+    free = free_cpus_for(listing, (service,))
     target = 'the allocator'
     if request.mode == MODE_NUMA and host is not None:
         free &= set(host.nodes.get(request.numa_node, []))
@@ -1050,114 +1012,20 @@ def _allocation(request, cores, mode, numa_node, addresses=None):
     }
 
 
-def _pool_demand(plan, host, listing, own_services):
-    """Per-node CPU demand the charm-owned pool has to cover.
-
-    CPUs held by other owners inside a node still occupy pool capacity,
-    so they are added to the charm's own demand. Without this, a pool
-    sized to the profile alone would be short exactly by whatever a
-    co-located workload already holds.
-
-    :rtype: dict[int, int]
-    """
-    demand = dict(plan.demand_by_node())
-    foreign = claimed_by_others(listing, own_services)
-    for node, cpus in host.nodes.items():
-        held = len(foreign & set(cpus))
-        if held:
-            demand[node] = demand.get(node, 0) + held
-    return demand
-
-
-def _activate_epa_pool(cpus, client):
-    """Journal pool activation across snap configuration and daemon restart.
-
-    The caller has established ownership and capability support before creating
-    this intent. Replay it before probing readiness: the previous restart may
-    have left the daemon stopped or still serving its old pool.
-    """
-    database = kv()
-    database.set(PENDING_POOL_KEY, list(cpus))
-    database.flush()
+def _list_ready_epa(client):
+    """Read the externally configured general pool before any profile work."""
     try:
-        epa_snap.set_pool(cpus)
-        listing = client.wait_ready()
-    except (epa_snap.SnapError, EpaError) as exc:
-        raise ResourceError(str(exc))
-    database.set(PENDING_POOL_KEY, None)
-    database.flush()
-    return listing
-
-
-def _ensure_epa(plan, host, own_services, client_factory=EpaClient):
-    """Ensure the EPA orchestrator is installed and has capacity.
-
-    :returns: tuple of (client, listing, epa state dict)
-    :raises ResourceError: EPA is unusable for the requested profile
-    """
-    try:
-        resource_path = resource_get(RESOURCE_NAME)
-    except Exception:
-        resource_path = None
-    if isinstance(resource_path, str):
-        # resource-get reports the path with a trailing newline.
-        resource_path = resource_path.strip()
-    channel = _config('epa-orchestrator-channel', 'latest/stable')
-
-    try:
-        origin = epa_snap.ensure_installed(resource_path, channel)
-    except epa_snap.SnapError as exc:
-        raise ResourceError(str(exc))
-    if origin != 'present':
-        _epa_charm_managed(True)
-    charm_managed = _epa_charm_managed()
-
-    client = client_factory()
-    pending_pool = kv().get(PENDING_POOL_KEY)
-    if charm_managed and pending_pool:
-        _activate_epa_pool(pending_pool, client)
-    try:
-        # A freshly installed daemon may still be binding its socket.
-        discovery = client.wait_ready(discover=True)
+        # The client checks capabilities before sending general-pool requests.
+        listing = client.list_allocations()
+        pool = listing.get('cpu_pool') or {}
+        if (pool.get('source') != 'configured' or
+                not pool.get('configured_cpus')):
+            raise EpaRequestError('EPA did not report a configured CPU list')
     except EpaError as exc:
-        raise ResourceError(str(exc))
-
-    if not client.supports_non_preemptive(discovery):
         raise ResourceError(
-            'the installed EPA orchestrator does not support '
-            'non-preemptive allocations, which this charm requires')
-    if 'cpu-pools' not in (discovery.get('supported_cpu_features') or []):
-        raise ResourceError(
-            'the installed EPA orchestrator does not support cpu-pools, '
-            'which this charm requires')
-
-    configured = epa_snap.get_configured_pool() if charm_managed else None
-    listing = {}
-    if not charm_managed or (configured and configured.strip() != 'isolated'):
-        try:
-            listing = client.list_allocations()
-        except EpaError as exc:
-            raise ResourceError(str(exc))
-    if charm_managed:
-        desired = epa_snap.compute_pool(
-            host.nodes,
-            demand_by_node=_pool_demand(plan, host, listing, own_services),
-            unbound_demand=plan.demand_unbound(),
-            excluded_cpus=parse_cpu_list(
-                (discovery.get('cpu_pool') or {}).get('configured_cpus')
-                or ''))
-        merged, changed = epa_snap.grow_pool(
-            configured, desired)
-        if changed:
-            listing = _activate_epa_pool(merged, client)
-
-    epa_state = {
-        'charm-managed': charm_managed,
-        'origin': origin,
-        'source': pool_source(listing),
-        'eligible-cpus': format_cpu_list(eligible_cpus(listing)),
-    }
-    return client, listing, epa_state
+            'Provide a compatible EPA daemon with a configured general CPU '
+            'pool on this host, then retry: {}'.format(exc)) from exc
+    return listing
 
 
 def reconcile(client_factory=EpaClient):
@@ -1270,22 +1138,19 @@ def reconcile(client_factory=EpaClient):
         if (state['osds'] or state['pending-transitions'] or
                 resource_apply.pending_restarts()):
             # The last OSD went away outside remove-disk. Release what this
-            # unit recorded, without installing or resizing EPA for a unit
-            # that has nothing left to allocate.
+            # unit recorded only after confirming EPA is ready.
             try:
                 client = client_factory()
-                _release_stale_claims(
-                    client, client.list_allocations(), set(), state)
-            except EpaError as exc:
-                state['warnings'].append(
-                    'cannot release the CPU allocations of removed OSDs: '
-                    '{}'.format(exc))
+                listing = _list_ready_epa(client)
+            except ResourceError as exc:
+                state['errors'] = [str(exc)]
+            else:
+                _release_stale_claims(client, listing, set(), state)
             for warning in state['warnings']:
                 log(warning, level=WARNING)
         _save_state(state)
         return state
 
-    _warn_oversized_overrides(profile, overrides, host.nodes)
     plan = build_plan(profile, osds, host, overrides)
     state['warnings'] = list(plan.warnings) + plan.deviations()
     if not plan.satisfiable:
@@ -1298,26 +1163,22 @@ def reconcile(client_factory=EpaClient):
     local_ids = set(str(osd.osd_id) for osd in osds)
     own_services = set(service_name_for(osd_id) for osd_id in local_ids)
 
+    client = client_factory()
     try:
-        client, listing, epa_state = _ensure_epa(
-            plan, host, own_services, client_factory)
+        listing = _list_ready_epa(client)
+        if _release_stale_claims(client, listing, local_ids, state):
+            # The released CPUs are free again; do not refuse a plan over them.
+            listing = _list_ready_epa(client)
     except ResourceError as exc:
         state['errors'] = [str(exc)]
         _save_state(state)
         return state
-    state['epa'] = epa_state
+    state['epa'] = {
+        'source': pool_source(listing),
+        'eligible-cpus': format_cpu_list(eligible_cpus(listing)),
+    }
 
-    if _release_stale_claims(client, listing, local_ids, state):
-        # The released CPUs are free again; do not refuse a plan over them.
-        try:
-            listing = client.list_allocations()
-        except EpaError as exc:
-            state['errors'] = [str(exc)]
-            _save_state(state)
-            return state
-
-    free = set(eligible_cpus(listing))
-    free.difference_update(claimed_by_others(listing, own_services))
+    free = free_cpus_for(listing, own_services)
     shortfalls = check_capacity(plan, free, host.nodes)
     if shortfalls and is_strict(profile):
         state['errors'] = [
@@ -1677,11 +1538,8 @@ def status_report(dry_run=None, client_factory=EpaClient):
         if dry_run:
             report['errors'] = list(plan.errors)
             report['warnings'] = plan.deviations()
-            free = set(eligible_cpus(listing or {}))
-            own = set(service_name_for(o.osd_id) for o in osds)
-            for name, entry in claims.items():
-                if name not in own:
-                    free.difference_update(entry['cores'])
+            own = {service_name_for(o.osd_id) for o in osds}
+            free = free_cpus_for(listing, own)
             report['shortfalls'] = check_capacity(plan, free, host.nodes)
     planned = dict((r.osd_id, r) for r in (plan.requests if plan else []))
     applied = state.get('osds') or {}

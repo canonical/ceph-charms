@@ -134,44 +134,6 @@ def numa_nodes(root='/'):
     return nodes
 
 
-def thread_siblings(cpu, root='/'):
-    """Return the SMT sibling group of a logical CPU, including itself.
-
-    :rtype: list[int]
-    """
-    path = os.path.join(
-        root, CPU_ROOT, 'cpu{}'.format(cpu),
-        'topology', 'thread_siblings_list')
-    value = _read(path)
-    if not value:
-        return [cpu]
-    siblings = parse_cpu_list(value.replace(' ', ','))
-    return siblings or [cpu]
-
-
-def physical_cores(cpus, root='/'):
-    """Group logical CPUs into SMT sibling groups.
-
-    Groups are ordered by their lowest logical CPU ID, and only contain
-    CPUs from the supplied set.
-
-    :param cpus: candidate logical CPU IDs
-    :type cpus: iterable[int]
-    :rtype: list[list[int]]
-    """
-    remaining = set(cpus)
-    groups = []
-    for cpu in sorted(remaining):
-        if cpu not in remaining:
-            continue
-        group = sorted(set(thread_siblings(cpu, root=root)) & remaining)
-        if not group:
-            group = [cpu]
-        remaining.difference_update(group)
-        groups.append(group)
-    return groups
-
-
 def _block_dir(device, root='/'):
     """Return the sysfs directory for a block device path."""
     name = os.path.basename(os.path.realpath(device))

@@ -133,28 +133,21 @@ class BundleTemplateTest(unittest.TestCase):
             'tests/resource-profiles/bundles/noble-resource-profiles.yaml.j2')
         self.template = jinja2.Environment(
             undefined=jinja2.StrictUndefined).from_string(path.read_text())
-        self.artifacts = {
-            'TEST_EPA_OSD_CHARM': '/tmp/ceph-osd.charm',
-            'TEST_EPA_SNAP': '/tmp/epa.snap',
-        }
 
-    def test_each_local_artifact_is_mandatory(self):
-        for missing in self.artifacts:
-            with self.subTest(missing=missing):
-                values = dict(self.artifacts)
-                del values[missing]
-                with self.assertRaises(jinja2.UndefinedError):
-                    self.template.render(**values)
+    def test_local_charm_is_mandatory(self):
+        with self.assertRaises(jinja2.UndefinedError):
+            self.template.render()
 
-    def test_local_artifacts_and_three_distinct_osd_hosts(self):
-        bundle = yaml.safe_load(self.template.render(**self.artifacts))
+    def test_local_charm_and_three_distinct_unmanaged_osd_hosts(self):
+        bundle = yaml.safe_load(self.template.render(
+            TEST_EPA_OSD_CHARM='/tmp/ceph-osd.charm'))
         mon = bundle['applications']['ceph-mon']
         osd = bundle['applications']['ceph-osd']
         self.assertEqual(mon['charm'], 'ch:ceph-mon')
         self.assertEqual(mon['channel'], 'tentacle/edge')
         self.assertEqual(osd['charm'], '/tmp/ceph-osd.charm')
-        self.assertEqual(osd['resources'],
-                         {'epa-orchestrator': '/tmp/epa.snap'})
+        self.assertEqual(osd['options']['performance-profile'], 'unmanaged')
+        self.assertNotIn('resources', osd)
         self.assertEqual(osd['num_units'], 3)
         self.assertEqual(len(set(osd['to'])), 3)
         self.assertFalse(bundle['local_overlay_enabled'])

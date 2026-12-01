@@ -1,5 +1,5 @@
-# Both local artifact paths are mandatory, absolute paths on the Zaza runner.
-# An undefined variable fails template rendering, before Juju deploys anything.
+# The local charm path is mandatory and absolute on the Zaza runner.
+# Provision EPA separately on each OSD host before running the tests.
 default-base: ubuntu@24.04
 local_overlay_enabled: false
 
@@ -27,8 +27,6 @@ applications:
     options:
       source: distro
       performance-profile: unmanaged
-    resources:
-      epa-orchestrator: {{ TEST_EPA_SNAP | string | tojson }}
     storage:
       osd-devices: loop,8G,2
     to: ['0', '1', '2']

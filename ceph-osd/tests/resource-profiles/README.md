@@ -4,7 +4,7 @@ This is a **disruptive, opt-in Zaza suite** for disposable models. It changes
 profiles, restarts OSDs, resets systemd start-limit counters, and stops/masks one
 OSD on the middle rollout host. Do not run it against production or a shared
 model. It is deliberately separate from `tests/tests.yaml` and the default CI
-bundles: the EPA snap is not yet published to the store.
+bundles. It requires an externally provisioned EPA daemon on each OSD host.
 
 ## Coverage
 
@@ -53,45 +53,70 @@ Charmcraft packages the checked-in `ceph-osd/lib/charms_ceph` library directly.
 After changing `charms.ceph/charms_ceph`, refresh that vendored copy before
 building.
 
-From the ceph-charms repository root, export **absolute paths** to those two
-artifacts. The bundle uses the specified OSD charm and EPA snap directly,
-without a store fallback or automatic selection of an old local artifact.
+From the ceph-charms repository root, set absolute artifact paths and name a
+new disposable model. Substitute your controller and actual build outputs.
 
 ```sh
 export TEST_EPA_OSD_CHARM="$PWD/ceph-osd/ceph-osd_ubuntu-24.04-amd64.charm"
-export TEST_EPA_SNAP="$HOME/src/snap-epa-orchestrator/epa-orchestrator_2026.1-06648a34_amd64.snap"
-# Adjust the snap filename to your actual build output.
+TEST_EPA_SNAP="$HOME/src/snap-epa-orchestrator/<local-build>.snap"
 export TEST_EPA_ARTIFACTS="$HOME/epa-functest-results"
+TEST_MODEL=resource-profiles
+juju add-model -c lxd-controller "$TEST_MODEL"
+juju switch "lxd-controller:$TEST_MODEL"
 
-tox -c ceph-osd -e func-resource-profiles
+tox -c ceph-osd -e venv -- functest-deploy --model "$TEST_MODEL" \
+  --test-directory tests/resource-profiles \
+  --bundle tests/resource-profiles/bundles/noble-resource-profiles.yaml
 ```
 
-Zaza's strict Jinja rendering rejects missing artifact environment variables.
-`TEST_*` variables are passed through by the charm's existing tox configuration.
-Select a local LXD Juju controller before invoking the runner if testing locally;
-Zaza creates a fresh model on the selected controller. `--keep-model` retains it
-for inspection. The bundle's `loop` storage follows the existing Ceph functional
-bundles and does not require formatting physical host disks.
+Zaza renders that `.yaml` path from the checked-in `.yaml.j2` template. The
+bundle deploys the local charm as `unmanaged`, without a snap resource. Its
+`loop` storage does not require formatting physical disks. Keep the intended
+controller selected: `functest-test` treats a prefix before `:` as a test model
+alias, not a Juju controller name.
 
-The equivalent command from `ceph-osd/` in an environment with the existing
-functional test requirements installed is:
+### Provision EPA on the test hosts
+
+Before running either scenario, install the compatible local snap on **each**
+OSD host and configure its general pool outside the charm. For example, for one
+of the rollout VMs with online CPUs `0-7`, no isolated CPUs and two loop-backed
+HDD-tier OSDs:
 
 ```sh
-functest-run-suite --keep-model --test-directory tests/resource-profiles
+OSD_UNIT=ceph-osd/0  # Repeat for each unit shown by juju status.
+CPU_POOL=2-7
+juju scp -m "$TEST_MODEL" "$TEST_EPA_SNAP" "$OSD_UNIT:/tmp/epa-test.snap"
+juju ssh -m "$TEST_MODEL" "$OSD_UNIT" -- \
+  "sudo snap install --dangerous /tmp/epa-test.snap && \
+   sudo snap set epa-orchestrator cpu-pool='$CPU_POOL' && \
+   sudo snap restart epa-orchestrator.daemon"
+juju run -m "$TEST_MODEL" "$OSD_UNIT" resource-allocation-status dry-run=balanced
+```
+
+Use only trusted local artifacts. Check each guest's online and isolated CPUs
+in `/sys/devices/system/cpu/` and its NUMA CPU lists in
+`/sys/devices/system/node/node*/cpulist`; choose a non-isolated CPU list with
+enough capacity for the scenario. Confirm the action reports EPA's configured
+pool, the expected eligible CPUs and no EPA error. After provisioning all
+hosts, start the rollout test from the repository root:
+
+```sh
+tox -c ceph-osd -e func-resource-profiles -- --model "$TEST_MODEL"
 ```
 
 ## Run against an existing disposable deployment
 
-The model must have the current EPA-enabled charm, the local snap resource
-attached, exactly three OSD units on distinct hosts, an OSD on each host, and a
-healthy Ceph cluster. Allow enough CPU capacity to satisfy balanced/minimal
-without warnings. Do not run other config changes, upgrades or failure tests
-concurrently.
+The model must have the current ceph-osd charm, exactly three OSD units on
+distinct hosts, an OSD on each host, and a healthy Ceph cluster. Provision EPA
+with an active general CPU pool as above (or with your own host provisioning).
+Allow enough CPU capacity to satisfy balanced/minimal without warnings. Do not
+run other config changes, upgrades or failure tests concurrently.
 
-From `ceph-osd/`:
+Select the model on the intended controller with `juju switch`, then from
+`ceph-osd/`:
 
 ```sh
-functest-test --model lxd-controller:MY-DISPOSABLE-MODEL \
+functest-test --model MY-DISPOSABLE-MODEL \
   --test-directory tests/resource-profiles \
   --tests tests.resource_profiles.ResourceProfileRolloutTest
 ```
@@ -187,8 +212,7 @@ juju add-machine    # a container for the MON
 juju deploy ceph-mon --channel tentacle/edge --to 1 --config source=distro \
     --config monitor-count=1 --config expected-osd-count=2
 juju deploy "$TEST_EPA_OSD_CHARM" ceph-osd --to 0 \
-    --resource epa-orchestrator="$TEST_EPA_SNAP" --config source=distro \
-    --config performance-profile=balanced \
+    --config source=distro --config performance-profile=unmanaged \
     --config osd-devices="/dev/disk/by-id/nvme-QEMU_NVMe_Ctrl_lxd_osd--n0 /dev/disk/by-id/nvme-QEMU_NVMe_Ctrl_lxd_osd--n1" \
     --config ceph-public-network="<LXD bridge subnet> 10.77.1.0/24"
 juju integrate ceph-osd:mon ceph-mon:osd
@@ -200,12 +224,20 @@ service that reports the second NIC and the `osd-n1` disk on node 1. The
 cluster network follows the `cluster` binding, so the OSD on the `osd-n1` disk
 binds both of its addresses to `10.77.1.10`.
 
+Set `TEST_MODEL=numa-net` with the intended controller selected, and follow
+[Provision EPA on the test hosts](#provision-epa-on-the-test-hosts) before running
+this test. Choose a pool spanning both guest NUMA nodes. For the 16-vCPU example
+with two NVMe OSDs, `balanced` requests eight CPUs per OSD; on this disposable
+VM you can use `0-15` if all 16 CPUs are online and non-isolated. For
+`performance`, also satisfy the strict cluster-network locality rule and either
+provide 16 eligible CPUs per node or set a smaller NVMe override.
+
 ### Run
 
 From `ceph-osd/`:
 
 ```sh
-functest-test --model lxd-controller:numa-net \
+functest-test --model numa-net \
   --test-directory tests/resource-profiles \
   --tests tests.network_binding.NetworkBindingTest
 ```

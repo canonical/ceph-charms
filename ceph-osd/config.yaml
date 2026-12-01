@@ -539,10 +539,13 @@ options:
       operation: every OSD whose allocation changes is restarted in turn,
       which can take hours on a large cluster.
 
-      Note this feature needs a supported epa-orchestrator snap. Check the
-      epa-orchestrator documentation for support. Also see the epa-orchestrator
-      resource and epa-orchestrator-channel config option.
-      
+      .
+      Before enabling a managed profile, provision a compatible EPA orchestrator
+      with a configured general CPU pool on each OSD host. The daemon must
+      support cpu-pools and non-preemptive-allocations. The charm never installs
+      or configures EPA and blocks if it cannot use the general pool. A fresh
+      unmanaged deployment does not require EPA.
+
   performance-profile-resources:
     type: string
     default: ""
@@ -560,11 +563,9 @@ options:
         {performance: {cpus: 16}}
         {performance: {cpus: {nvme: 16, hdd: 6}}}
       .
-      An invalid value blocks the unit. A count above 75% of a NUMA node's
-      logical CPUs is logged as a warning: when the charm manages the EPA
-      orchestrator's CPU pool it offers at most that share of each node, so
-      such a count cannot be placed there. Like `performance-profile`, set
-      this option at deployment time: changing it later triggers the same
+      An invalid value blocks the unit. Counts must fit the available CPUs
+      in EPA's general pool on the target NUMA node. Like `performance-profile`,
+      set this option at deployment time: changing it later triggers the same
       rolling restart.
   suppress-profile-warnings:
     type: boolean
@@ -574,14 +575,6 @@ options:
       `performance-profile`. Deviations are still logged, and errors, drift
       between desired and actual settings, and unrelated Ceph health problems
       are never suppressed.
-  epa-orchestrator-channel:
-    type: string
-    default: latest/stable
-    description: |
-      Snap store channel used to install the EPA orchestrator when no
-      `epa-orchestrator` resource is attached and `performance-profile` is not
-      `unmanaged`. An EPA orchestrator that is already installed on the host is
-      always used as-is: neither its revision nor its CPU pool is modified.
   force-net-addr:
     type: boolean
     default: False

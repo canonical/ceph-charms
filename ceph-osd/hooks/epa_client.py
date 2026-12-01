@@ -26,17 +26,11 @@ it (per the EPA integration contract).
 
 import json
 import socket
-import time
 
 from host_topology import parse_cpu_list
 
 API_VERSION = '1.0'
 SOCKET_PATH = '/var/snap/epa-orchestrator/current/data/epa.sock'
-
-# The daemon rebinds its socket on (re)start, so it can refuse
-# connections for a moment after snapd reports the service as started.
-READY_TIMEOUT = 120
-READY_INTERVAL = 2
 
 POLICY_NON_PREEMPTIVE = 'non-preemptive'
 FEATURE_NON_PREEMPTIVE = 'non-preemptive-allocations'
@@ -143,9 +137,8 @@ class EpaClient(object):
     def discover(self):
         """Check capabilities through the always-available isolated pool.
 
-        This must work before the charm configures the general pool. Older
-        daemons silently ignore pool selectors, so reject them before sending
-        any general-pool request, especially a mutation.
+        Older daemons silently ignore pool selectors, so reject them before
+        sending any general-pool request, especially a mutation.
         """
         listing = self._request({
             'action': 'list_allocations',
@@ -185,41 +178,6 @@ class EpaClient(object):
             'action': 'list_allocations',
             'service_name': 'ceph-osd-charm',
         })
-
-    def wait_ready(self, timeout=READY_TIMEOUT, interval=READY_INTERVAL,
-                   now=time.time, sleep=time.sleep, discover=False):
-        """Wait for the daemon to answer, and return its state.
-
-        A freshly installed or restarted daemon rebinds its socket, so a
-        request issued immediately after ``snap install``/``snap
-        restart`` can be refused even though the daemon is healthy.
-        Set ``discover`` to check capabilities before general capacity exists.
-
-        :rtype: dict
-        :raises EpaUnavailable: the daemon never answered
-        """
-        deadline = now() + timeout
-        while True:
-            try:
-                return self.discover() if discover else self.list_allocations()
-            except EpaUnavailable as exc:
-                failure = exc
-            if now() >= deadline:
-                raise failure
-            sleep(interval)
-
-    def supports_non_preemptive(self, listing=None):
-        """Report whether protected ownership is supported.
-
-        Older daemons silently ignore unknown request fields, so the
-        advertised capability is the only safe signal.
-
-        :rtype: bool
-        """
-        if listing is None:
-            listing = self.list_allocations()
-        features = listing.get('supported_cpu_features') or []
-        return FEATURE_NON_PREEMPTIVE in features
 
     def _check_policy(self, response):
         """Verify the daemon confirmed protected ownership."""
@@ -309,24 +267,6 @@ def pool_source(listing):
     """Return the active pool source (``isolated`` or ``configured``)."""
     pool = listing.get('cpu_pool') or {}
     return pool.get('source')
-
-
-def claimed_by_others(listing, own_services):
-    """Return the CPUs claimed by owners other than this charm.
-
-    :param listing: a ``list_allocations`` response
-    :type listing: dict
-    :param own_services: EPA service names owned by this charm
-    :type own_services: iterable[str]
-    :rtype: set[int]
-    """
-    own = set(own_services)
-    claimed = set()
-    for name, entry in allocations_by_service(listing).items():
-        if name in own:
-            continue
-        claimed.update(entry['cores'])
-    return claimed
 
 
 def free_cpus_for(listing, own_services):

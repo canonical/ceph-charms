@@ -12,7 +12,7 @@
 """Opt-in Zaza tests of resource rollouts on three disposable OSD hosts.
 
 Never run this disruptive suite against a production or shared model.
-See resource-profiles/README.md for the local-snap deployment recipe.
+See resource-profiles/README.md for external EPA provisioning and deployment.
 """
 
 import asyncio

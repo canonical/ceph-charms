@@ -49,12 +49,9 @@ resource or tier, or a count that is not a positive integer, blocks the unit
 without allocating anything. Like the profile itself, the override applies to
 the whole application.
 
-The charm never offers more than 75% of a NUMA node's logical CPUs to the EPA
-orchestrator (see [CPU pool](#cpu-pool)), so a count above that is logged as a
-warning naming the affected nodes. The count is not refused because of the
-warning alone, since an externally managed pool is not capped by the charm. If
-the allocator cannot grant the CPUs, `performance` blocks the unit on the
-capacity check.
+The capacity check uses the eligible CPUs reported by EPA's general pool,
+excluding other workloads' claims. If the requested CPUs do not fit on the
+target NUMA node, `performance` blocks the unit. See [CPU pool](#cpu-pool).
 
 Changing the override is a configuration change like any other: it starts a
 new rolling generation, and OSDs whose CPU count changed are stopped, have
@@ -318,57 +315,36 @@ The charm only chooses addresses. It does not configure routing or ARP:
 
 ## The EPA orchestrator
 
-CPU ownership is recorded with the [EPA
-orchestrator](https://github.com/canonical/snap-epa-orchestrator) so that
-other cooperating workloads on the host do not claim the same CPUs. The
-charm:
+Before enabling a managed profile, provision a compatible [EPA
+orchestrator](https://github.com/canonical/snap-epa-orchestrator) on each OSD
+host and make sure its general CPU pool is configured and active. The charm
+connects to the daemon at `/var/snap/epa-orchestrator/current/data/epa.sock`.
+It never installs, refreshes or restarts the daemon, or configures or resizes
+its pool. A fresh `unmanaged` deployment does not need EPA.
 
-* uses an EPA orchestrator that is **already installed**, as-is: neither
-  its revision nor its `cpu-pool` is modified;
-* otherwise installs the `epa-orchestrator` charm resource, falling back
-  to the store channel in `epa-orchestrator-channel`, and then owns the
-  CPU pool;
-* requires the daemon to advertise `non-preemptive-allocations` and
-  `cpu-pools`, and to confirm both `pool: general` and
-  `preemption_policy: non-preemptive` on every claim. Without
-  that confirmation the unit blocks rather than taking an allocation that
-  another client could reclaim;
-* uses one EPA service identity per OSD, `ceph-osd.<id>`.
+The charm checks `non-preemptive-allocations` and `cpu-pools` through the
+default isolated listing before using the general pool. It explicitly
+selects `general` for listing, allocation and release, verifies the pool in
+each response, and requires `preemption_policy: non-preemptive` on claims.
+Each OSD uses the EPA service identity `ceph-osd.<id>`.
 
-EPA is **bookkeeping, not enforcement**: it never applies affinity, moves
-processes or activates kernel isolation.
+If the daemon is unavailable, incompatible or the general pool is not
+configured, the unit blocks before changing claims, drop-ins or restarting
+OSDs for the requested profile. Fix EPA on the affected host, then trigger
+reconciliation as described under [Enforcement and restarts](#enforcement-and-restarts).
 
 ### CPU pool
 
-EPA defaults requests to the `isolated` pool, even when `cpu-pool` is
-configured. The charm explicitly selects `general` for listing, allocation,
-and release. An externally managed snap must already have a general pool
-configured and its daemon restarted. The charm checks capabilities through
-the default isolated listing before attempting any general-pool operation.
+Follow the EPA documentation to configure a general pool of non-isolated
+CPUs and activate it by restarting the daemon. Size it for the profile's
+demand on each relevant NUMA node, accounting for other workloads' claims
+and leaving capacity for host housekeeping. The charm uses the eligible
+capacity EPA reports; it does not reserve or grow that capacity in advance.
 
-When the charm owns the installation it configures the general pool:
-
-* every NUMA node contributes CPUs, so NUMA-aligned requests can be
-  served wherever an OSD's device lives;
-* per node the size is the profile's demand, floored at 20% and capped at
-  75% of that node's logical CPUs;
-* whole physical cores are preferred, selected from the highest numbered
-  cores downwards, and CPU 0 with its SMT siblings is never offered;
-* isolated CPUs are excluded, because EPA requires disjoint pools;
-* the pool only ever grows. Shrinking it requires coordinated workload
-  migration, and EPA rejects pool changes that exclude CPUs it already
-  granted.
-
-Pool changes are journaled before configuring the snap. If configuration or
-restart is interrupted, the next managed reconciliation retries activation
-before checking daemon readiness, even when profile demand is unchanged.
-The pending change is cleared only after the general pool answers successfully.
-An old interrupted change made before this journal existed still requires
-`sudo snap restart epa-orchestrator.daemon` before retrying reconciliation;
-the charm does not infer permission to restart from arbitrary listing errors.
-
-Note that pool eligibility is accounting, not kernel isolation: nothing
-prevents unrelated host processes from running on those CPUs.
+EPA is **bookkeeping, not enforcement**: it prevents overlapping claims
+between cooperating workloads, but it never applies affinity, moves
+processes or activates kernel isolation. Unrelated processes can still run
+on those CPUs.
 
 ## Enforcement and restarts
 
@@ -528,8 +504,9 @@ Heterogeneous hosts must be previewed per unit.
 
 An opt-in [Zaza suite](tests/resource-profiles/README.md) exercises live rolling
 restarts, a failed middle participant, fencing of successors, and recovery of a
-queued request. It requires three disposable OSD hosts and locally built charm
-and EPA snap artifacts; it is not part of the default functional-test gate.
+queued request. The suite also documents a NUMA-local network binding scenario.
+Both require disposable hosts with EPA provisioned separately from ceph-osd;
+neither is part of the default functional-test gate.
 
 ## Out of scope in this iteration
 
