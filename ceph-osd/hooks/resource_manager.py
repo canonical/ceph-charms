@@ -1481,13 +1481,14 @@ def status_report(dry_run=None, client_factory=EpaClient):
     :rtype: dict
     """
     state = get_state()
+    managed_preview = is_managed(dry_run)
     report = {
         'profile': state.get('profile', PROFILE_UNMANAGED),
         'requested-profile': state.get(
             'requested-profile', state.get('profile', PROFILE_UNMANAGED)),
         'epa': dict(state.get('epa') or {}),
         'warnings': list(state.get('warnings') or []),
-        'errors': list(state.get('errors') or []),
+        'errors': [] if managed_preview else list(state.get('errors') or []),
         'drift': list(state.get('drift') or []),
         'rollout': dict(state.get('rollout') or {}),
         'osds': [],
@@ -1496,10 +1497,14 @@ def status_report(dry_run=None, client_factory=EpaClient):
         report['dry-run'] = dry_run
 
     try:
-        listing = client_factory().list_allocations()
-    except EpaError as exc:
+        client = client_factory()
+        listing = (_list_ready_epa(client) if managed_preview
+                   else client.list_allocations())
+    except (EpaError, ResourceError) as exc:
         listing = {}
         report['epa']['error'] = str(exc)
+        if managed_preview:
+            report['errors'].append(str(exc))
     if listing:
         report['epa'].update({
             'source': pool_source(listing),
@@ -1535,12 +1540,13 @@ def status_report(dry_run=None, client_factory=EpaClient):
         report['resource-overrides'] = overrides
     if is_managed(profile) and overrides is not None:
         plan = build_plan(profile, osds, host, overrides)
-        if dry_run:
-            report['errors'] = list(plan.errors)
+        if managed_preview:
+            report['errors'].extend(plan.errors)
             report['warnings'] = plan.deviations()
-            own = {service_name_for(o.osd_id) for o in osds}
-            free = free_cpus_for(listing, own)
-            report['shortfalls'] = check_capacity(plan, free, host.nodes)
+            if listing:
+                own = {service_name_for(o.osd_id) for o in osds}
+                free = free_cpus_for(listing, own)
+                report['shortfalls'] = check_capacity(plan, free, host.nodes)
     planned = dict((r.osd_id, r) for r in (plan.requests if plan else []))
     applied = state.get('osds') or {}
 

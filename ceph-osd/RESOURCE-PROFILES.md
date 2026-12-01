@@ -498,7 +498,10 @@ juju run ceph-osd/0 resource-allocation-status dry-run=performance
 The action is read-only. `dry-run` previews another profile using the
 same calculation the charm uses when applying one, without claiming
 CPUs, writing drop-ins, restarting OSDs or changing unit status.
-Heterogeneous hosts must be previewed per unit.
+For managed profiles it checks EPA readiness before assessing capacity. If
+EPA is not ready, the action reports the reason in `epa.error` and `errors`
+instead of reporting a capacity shortfall. Preview each heterogeneous host
+separately.
 
 ## Functional tests
 

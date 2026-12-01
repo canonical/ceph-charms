@@ -2040,6 +2040,33 @@ class StatusReportTestCase(ManagerTestCase):
         self.assertEqual(epa.claims, {})
         self.assertEqual(self.applied, [])
 
+    def test_managed_preview_reports_the_same_epa_readiness_error_as_apply(
+            self):
+        epa = FakeEpa([], TWO_NODES, configured_cpus='')
+        osds = [osd(0)]
+        report = self.report(epa, osds, dry_run=rp.PROFILE_BALANCED)
+        self.assertEqual(epa.calls, [('list',)])
+        self.assertEqual(resource_manager.get_state(), {})
+        self.assertEqual(self.applied, [])
+        self.clear_allocation.assert_not_called()
+        self.stop_osd.assert_not_called()
+
+        applied = self.reconcile(rp.PROFILE_BALANCED, osds, epa)
+        self.assertIn('configured general CPU pool on this host',
+                      ' '.join(applied['errors']))
+        self.assertEqual(report['errors'], applied['errors'])
+        self.assertEqual(report['epa']['error'], applied['errors'][0])
+        self.assertNotIn('shortfalls', report)
+
+    def test_managed_preview_reports_shortfall_for_configured_offline_pool(
+            self):
+        epa = FakeEpa([], TWO_NODES, configured_cpus='1-8')
+        report = self.report(epa, [osd(0)], dry_run=rp.PROFILE_BALANCED)
+        self.assertEqual(report['errors'], [])
+        self.assertNotIn('error', report['epa'])
+        self.assertEqual(report['epa']['eligible-cpus'], '')
+        self.assertTrue(report['shortfalls'])
+
     def test_dry_run_uses_overrides(self):
         self.config['performance-profile-resources'] = (
             '{performance: {cpus: {nvme: 7}}}')
