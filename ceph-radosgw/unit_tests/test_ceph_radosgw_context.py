@@ -105,6 +105,25 @@ class HAProxyContextTests(CharmTestCase):
         self.assertEqual(5000, ctxt['haproxy_check_timeout'])
         self.assertEqual(' inter 2000', ctxt['haproxy_check_inter'])
 
+    def test_backend_address_uses_binding_primary_instead_of_vip(self):
+        haproxy_context = context.context.HAProxyContext()
+        vip = '10.0.0.10'
+        unit_address = '10.0.0.11'
+
+        with patch(
+                'charmhelpers.contrib.openstack.context.get_relation_ip',
+                return_value=vip), \
+                patch('charmhelpers.contrib.openstack.context.config',
+                      return_value=vip), \
+                patch(
+                    'charmhelpers.contrib.openstack.context'
+                    '.network_get_primary_address',
+                    return_value=unit_address):
+            address = haproxy_context._get_backend_address(
+                'public', '10.0.0.0/24')
+
+        self.assertEqual(unit_address, address)
+
 
 class MonContextTest(CharmTestCase):
     maxDiff = None

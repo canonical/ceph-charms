@@ -986,6 +986,28 @@ class HAProxyContext(OSContextGenerator):
         self.singlenode_mode = singlenode_mode
         self.exporter_stats_port = exporter_stats_port
 
+    def _get_backend_address(self, binding, cidr_network=None):
+        """Return a local address for HAProxy, never a configured VIP."""
+        address = get_relation_ip(binding, cidr_network)
+        vip_config = config('vip')
+        vip_set = set(vip_config.split()) if vip_config else set()
+        if address not in vip_set:
+            return address
+
+        try:
+            address = network_get_primary_address(binding)
+        except (NotImplementedError, NoNetworkBinding):
+            log('Unable to resolve primary address for HAProxy binding {}; '
+                'falling back to the private address'.format(binding),
+                WARNING)
+            address = local_address(unit_get_fallback='private-address')
+
+        if address in vip_set:
+            raise ValueError(
+                'Unable to resolve a non-VIP HAProxy backend address for '
+                'binding {}'.format(binding))
+        return address
+
     def __call__(self):
         if not os.path.isdir(HAPROXY_RUN_DIR):
             mkdir(path=HAPROXY_RUN_DIR)
@@ -1006,8 +1028,8 @@ class HAProxyContext(OSContextGenerator):
             else:
                 _addr_map_type = addr_type
             # Network spaces aware
-            laddr = get_relation_ip(ADDRESS_MAP[_addr_map_type]['binding'],
-                                    config(cfg_opt))
+            laddr = self._get_backend_address(
+                ADDRESS_MAP[_addr_map_type]['binding'], config(cfg_opt))
             if laddr:
                 netmask = get_netmask_for_address(laddr)
                 cluster_hosts[laddr] = {
@@ -1030,7 +1052,7 @@ class HAProxyContext(OSContextGenerator):
         # will either be the only backend or the fallback if no acls
         # match in the frontend
         # Network spaces aware
-        addr = get_relation_ip('cluster')
+        addr = self._get_backend_address('cluster')
         cluster_hosts[addr] = {}
         netmask = get_netmask_for_address(addr)
         cluster_hosts[addr] = {
@@ -1261,6 +1283,66 @@ class ApacheSSLContext(OSContextGenerator):
 
         return sorted(list(set(cns)))
 
+    def _get_network_bind_address(self, net_type, fallback, vip_set):
+        net_config = config(ADDRESS_MAP[net_type]['config'])
+        binding = ADDRESS_MAP[net_type]['binding']
+        if net_config:
+            address = get_address_in_network(net_config, fallback)
+        else:
+            try:
+                address = network_get_primary_address(binding)
+            except (NotImplementedError, NoNetworkBinding):
+                address = fallback
+
+        if address in vip_set:
+            try:
+                address = network_get_primary_address(binding)
+            except (NotImplementedError, NoNetworkBinding):
+                address = fallback
+        return address
+
+    def _get_configured_bind_address_for_vip(
+            self, vip, fallback, vip_set):
+        for net_type in [INTERNAL, ADMIN, PUBLIC]:
+            net_config = config(ADDRESS_MAP[net_type]['config'])
+            if net_config and is_address_in_network(net_config, vip):
+                return self._get_network_bind_address(
+                    net_type, fallback, vip_set)
+        return None
+
+    def _get_binding_address_for_vip(self, vip, vip_set):
+        for net_type in [INTERNAL, ADMIN, PUBLIC]:
+            try:
+                binding = ADDRESS_MAP[net_type]['binding']
+                candidate = network_get_primary_address(binding)
+                candidate_cidr = resolve_network_cidr(candidate)
+                if (candidate not in vip_set and
+                        is_address_in_network(candidate_cidr, vip)):
+                    return candidate
+            except (NotImplementedError, NoNetworkBinding):
+                continue
+        return None
+
+    def _get_unmatched_vip_bind_address(self, vip, fallback, vip_set):
+        bind_address = self._get_configured_bind_address_for_vip(
+            vip, fallback, vip_set)
+        if bind_address:
+            return bind_address
+
+        bind_address = self._get_binding_address_for_vip(vip, vip_set)
+        if bind_address:
+            return bind_address
+
+        try:
+            vip_cidr = resolve_network_cidr(vip)
+            candidate = get_address_in_network(vip_cidr, fallback)
+            if candidate not in vip_set:
+                return candidate
+        except Exception as exc:
+            log('Unable to resolve local bind address for VIP '
+                '{}: {}'.format(vip, exc), WARNING)
+        return fallback
+
     def get_network_addresses(self):
         """For each network configured, return corresponding address and
            hostnamr or vip (if available).
@@ -1289,29 +1371,11 @@ class ApacheSSLContext(OSContextGenerator):
         fallback = local_address(unit_get_fallback="private-address")
 
         for net_type in [INTERNAL, ADMIN, PUBLIC]:
-            net_config = config(ADDRESS_MAP[net_type]['config'])
-            binding = ADDRESS_MAP[net_type]['binding']
             # NOTE(jamespage): Fallback must always be private address
             #                  as this is used to bind services on the
             #                  local unit.
-            if net_config:
-                addr = get_address_in_network(net_config,
-                                              fallback)
-            else:
-                try:
-                    addr = network_get_primary_address(binding)
-                except (NotImplementedError, NoNetworkBinding):
-                    addr = fallback
-
-            # If get_address_in_network picked up a Pacemaker-managed VIP
-            # (secondary address on the interface), fall back to the Juju
-            # binding primary address which is always the unit's own stable
-            # local IP.  HAProxy forwards to local IPs, not VIPs.
-            if addr in vip_set:
-                try:
-                    addr = network_get_primary_address(binding)
-                except (NotImplementedError, NoNetworkBinding):
-                    addr = fallback
+            addr = self._get_network_bind_address(
+                net_type, fallback, vip_set)
 
             endpoint_addresses = resolve_addresses(net_type)
             if endpoint_addresses:
@@ -1328,49 +1392,8 @@ class ApacheSSLContext(OSContextGenerator):
         if vip_set and is_clustered():
             covered_endpoints = {ep for _, ep in addresses}
             for vip in sorted(vip_set - covered_endpoints):
-                bind_addr = None
-                # Check if VIP belongs to an explicitly configured network
-                for net_type in [INTERNAL, ADMIN, PUBLIC]:
-                    net_config = config(ADDRESS_MAP[net_type]['config'])
-                    if net_config and is_address_in_network(
-                            net_config, vip):
-                        bind_addr = get_address_in_network(
-                            net_config, fallback)
-                        if bind_addr in vip_set:
-                            try:
-                                bind_addr = network_get_primary_address(
-                                    ADDRESS_MAP[net_type]['binding'])
-                            except (NotImplementedError, NoNetworkBinding):
-                                bind_addr = fallback
-                        break
-                # Otherwise try each Juju binding to find a matching one
-                if not bind_addr:
-                    for net_type in [INTERNAL, ADMIN, PUBLIC]:
-                        try:
-                            candidate = network_get_primary_address(
-                                ADDRESS_MAP[net_type]['binding'])
-                            candidate_cidr = resolve_network_cidr(
-                                candidate)
-                            if is_address_in_network(
-                                    candidate_cidr, vip):
-                                bind_addr = candidate
-                                break
-                        except (NotImplementedError, NoNetworkBinding):
-                            continue
-                # Last resort: resolve the VIP's own network CIDR and
-                # find a local (non-VIP) address on that network.
-                if not bind_addr:
-                    try:
-                        vip_cidr = resolve_network_cidr(vip)
-                        candidate = get_address_in_network(
-                            vip_cidr, fallback)
-                        if candidate not in vip_set:
-                            bind_addr = candidate
-                    except Exception as exc:
-                        log('Unable to resolve local bind address for VIP '
-                            '{}: {}'.format(vip, exc), WARNING)
-                if not bind_addr:
-                    bind_addr = fallback
+                bind_addr = self._get_unmatched_vip_bind_address(
+                    vip, fallback, vip_set)
                 addresses.append((bind_addr, vip))
 
         # Preserve insertion order for deterministic rendering while
