@@ -54,13 +54,13 @@ class FakeEpa(object):
 
     FEATURES = ['non-preemptive-allocations', 'cpu-pools']
 
-    def __init__(self, eligible, nodes, features=None, foreign=None,
-                 source='configured'):
+    def __init__(self, eligible, nodes, foreign=None, configured_cpus=None):
         self.eligible = list(eligible)
         self.nodes = nodes
-        self.features = list(self.FEATURES if features is None else features)
         self.claims = dict(foreign or {})
-        self.source = source
+        self.configured_cpus = (format_cpu_list(self.eligible)
+                                if configured_cpus is None
+                                else configured_cpus)
         self.calls = []
 
     def _free(self, service=None):
@@ -74,10 +74,11 @@ class FakeEpa(object):
     def list_allocations(self):
         self.calls.append(('list',))
         return {
-            'supported_cpu_features': self.features,
+            'pool': 'general',
+            'supported_cpu_features': self.FEATURES,
             'cpu_pool': {
-                'source': self.source,
-                'configured_cpus': format_cpu_list(self.eligible),
+                'source': 'configured',
+                'configured_cpus': self.configured_cpus,
                 'eligible_cpus': format_cpu_list(self.eligible),
                 'unavailable_allocated_cpus': '',
             },
@@ -90,19 +91,6 @@ class FakeEpa(object):
                 for name, cores in sorted(self.claims.items())
             ],
         }
-
-    def wait_ready(self, discover=False, **kwargs):
-        if discover:
-            return {
-                'pool': 'isolated',
-                'supported_cpu_features': self.features,
-                'cpu_pool': {'configured_cpus': ''},
-                'allocations': [],
-            }
-        return self.list_allocations()
-
-    def supports_non_preemptive(self, listing=None):
-        return 'non-preemptive-allocations' in self.features
 
     def allocate_numa_cores(self, service, numa_node, count):
         self.calls.append(('numa', service, numa_node, count))
@@ -163,12 +151,12 @@ def osd(osd_id, tier=rp.TIER_NVME, node=0, aux_nodes=None, device=None):
 
 
 TWO_NODES = {0: list(range(0, 16)), 1: list(range(16, 32))}
-# Room for more than one performance OSD, and under the pool cap, per node.
+# Room for more than one performance OSD per node.
 WIDE_NODES = {0: list(range(0, 32)), 1: list(range(32, 64))}
 
 
 class ManagerTestCase(unittest.TestCase):
-    """Common wiring: fake unit database, config, snap and enforcement."""
+    """Common wiring: fake unit database, config and enforcement."""
 
     def setUp(self):
         super(ManagerTestCase, self).setUp()
@@ -176,15 +164,10 @@ class ManagerTestCase(unittest.TestCase):
         self.config = {
             'performance-profile': rp.PROFILE_UNMANAGED,
             'suppress-profile-warnings': False,
-            'epa-orchestrator-channel': 'latest/stable',
         }
         self.applied = []
         self.restarted = []
         self.cleared = []
-        self.pool = None
-        self.pools_set = []
-        self.resource_path = None
-        self.epa = None
 
         patcher = patch.object(resource_manager.resource_apply,
                                'wait_for_osd', return_value=True)
@@ -228,27 +211,10 @@ class ManagerTestCase(unittest.TestCase):
 
         for name, replacement in (
                 ('kv', lambda: self.kv),
-                ('config', lambda key: self.config.get(key)),
-                ('resource_get', lambda name: self.resource_path)):
+                ('config', lambda key: self.config.get(key))):
             patcher = patch.object(resource_manager, name, replacement)
             patcher.start()
             self.addCleanup(patcher.stop)
-
-        patcher = patch.object(resource_manager.epa_snap, 'ensure_installed')
-        self.ensure_installed = patcher.start()
-        self.ensure_installed.return_value = 'present'
-        self.addCleanup(patcher.stop)
-
-        patcher = patch.object(resource_manager.epa_snap,
-                               'get_configured_pool')
-        self.get_configured_pool = patcher.start()
-        self.get_configured_pool.side_effect = lambda: self.pool
-        self.addCleanup(patcher.stop)
-
-        patcher = patch.object(resource_manager.epa_snap, 'set_pool')
-        self.set_pool = patcher.start()
-        self.set_pool.side_effect = self._set_pool
-        self.addCleanup(patcher.stop)
 
         patcher = patch.object(resource_manager.resource_apply,
                                'apply_allocations')
@@ -265,14 +231,6 @@ class ManagerTestCase(unittest.TestCase):
             lambda osd_id, **kwargs: self.cleared.append(osd_id) or True)
         self.addCleanup(patcher.stop)
 
-    def _set_pool(self, cpus):
-        self.pool = format_cpu_list(cpus)
-        self.pools_set.append(self.pool)
-        if self.epa is not None:
-            # A configured pool is exactly what the daemon can grant.
-            self.epa.eligible = parse_cpu_list(self.pool)
-        return self.pool
-
     def _apply(self, profile, allocations, **kwargs):
         self.applied.append((profile, allocations))
         return [a['osd-id'] for a in allocations]
@@ -281,7 +239,6 @@ class ManagerTestCase(unittest.TestCase):
                   interface='eth0'):
         """Run a reconcile against fixed host facts."""
         self.config['performance-profile'] = profile
-        self.epa = epa
         host = rp.HostFacts(nodes=nodes or TWO_NODES,
                             nic_interface=interface,
                             nic_nodes=set(nic_nodes))
@@ -365,13 +322,25 @@ class ProfileConfigTestCase(ManagerTestCase):
 
 class UnmanagedTestCase(ManagerTestCase):
 
+    def test_default_reconcile_does_not_need_epa(self):
+        del self.config['performance-profile']
+        with patch.object(resource_manager, 'collect_osd_facts',
+                          return_value=[osd(0)]), \
+                patch.object(resource_manager, 'collect_host_facts') as host, \
+                patch.object(resource_manager, 'EpaClient') as client:
+            state = resource_manager.safe_reconcile(client_factory=client)
+        self.assertEqual(state['requested-profile'], rp.PROFILE_UNMANAGED)
+        self.assertEqual(state['errors'], [])
+        host.assert_not_called()
+        client.assert_not_called()
+        self.assertEqual(self.applied, [])
+
     def test_unmanaged_keeps_the_current_allocation(self):
         previous = {
             'version': 1,
             'profile': rp.PROFILE_BALANCED,
             'osds': {'0': {'osd-id': '0', 'cores': '4-11', 'mode': 'numa',
                            'numa-node': 0, 'numa-policy': 'preferred'}},
-            'epa': {'charm-managed': True},
         }
         self.kv.set(resource_manager.STATE_KEY, previous)
         epa = FakeEpa(range(0, 16), TWO_NODES,
@@ -454,30 +423,6 @@ class PerformanceReconcileTestCase(ManagerTestCase):
         self.stop_osd.assert_called_once_with('0')
         self.assertEqual(state['restarted'], ['0'])
 
-    def test_override_above_the_pool_cap_is_logged(self):
-        # The charm offers at most 12 of a 16-CPU node to EPA.
-        self.config['performance-profile-resources'] = (
-            '{performance: {cpus: {nvme: 13, hdd: 12}}}')
-        epa = FakeEpa(range(0, 32), TWO_NODES)
-        with patch.object(resource_manager, 'log') as log:
-            self.reconcile(rp.PROFILE_PERFORMANCE, [osd(0)], epa)
-        warnings = [c[0][0] for c in log.call_args_list
-                    if c[1].get('level') == resource_manager.WARNING and
-                    'performance-profile-resources' in c[0][0]]
-        self.assertEqual(warnings, [
-            'performance-profile-resources: 13 logical CPUs per nvme OSD '
-            'for profile performance exceed 75% of the logical CPUs of '
-            'NUMA node(s) 0,1'])
-
-    def test_override_within_the_pool_cap_is_not_logged(self):
-        self.config['performance-profile-resources'] = (
-            '{performance: {cpus: 12}}')
-        epa = FakeEpa(range(0, 32), TWO_NODES)
-        with patch.object(resource_manager, 'log') as log:
-            self.reconcile(rp.PROFILE_PERFORMANCE, [osd(0)], epa)
-        self.assertFalse([c for c in log.call_args_list
-                          if 'performance-profile-resources' in c[0][0]])
-
     def test_refuses_a_plan_that_is_not_numa_aligned(self):
         epa = FakeEpa(range(0, 32), TWO_NODES)
         state = self.reconcile(rp.PROFILE_PERFORMANCE, [osd(7, node=1)], epa,
@@ -506,31 +451,6 @@ class PerformanceReconcileTestCase(ManagerTestCase):
         self.assertIn('granted 15 of 16', state['errors'][0])
         self.assertEqual(self.applied, [])
 
-    def test_missing_non_preemptive_support_blocks(self):
-        epa = FakeEpa(range(0, 32), TWO_NODES, features=[])
-        state = self.reconcile(rp.PROFILE_PERFORMANCE, [osd(0)], epa)
-        self.assertIn('non-preemptive', state['errors'][0])
-        self.assertEqual(epa.claims, {})
-
-    def test_missing_named_pool_support_blocks_before_configuration(self):
-        self.ensure_installed.return_value = 'store'
-        epa = FakeEpa(range(0, 32), TWO_NODES,
-                      features=['non-preemptive-allocations'])
-        state = self.reconcile(rp.PROFILE_PERFORMANCE, [osd(0)], epa)
-        self.assertIn('cpu-pools', state['errors'][0])
-        self.assertEqual(epa.claims, {})
-        self.assertEqual(self.pools_set, [])
-
-    def test_unreachable_allocator_blocks(self):
-        class Unreachable(object):
-            def wait_ready(self, **kwargs):
-                raise epa_client.EpaUnavailable('socket missing')
-
-        state = self.reconcile(rp.PROFILE_PERFORMANCE, [osd(0)],
-                               Unreachable())
-        self.assertIn('socket missing', state['errors'][0])
-        self.assertEqual(self.applied, [])
-
     def test_foreign_claims_are_never_taken(self):
         epa = FakeEpa(range(0, 16), TWO_NODES,
                       foreign={'nova-compute': [0, 1, 2, 3, 4]})
@@ -544,8 +464,7 @@ class PerformanceReconcileTestCase(ManagerTestCase):
         self.assertEqual(state['osds'], {})
         self.assertEqual(state['errors'], [])
         self.assertEqual(self.applied, [])
-        # A fresh unit neither installs nor queries the allocator.
-        self.ensure_installed.assert_not_called()
+        # A fresh unit with nothing to allocate does not query EPA.
         self.assertEqual(epa.calls, [])
 
     def test_refusal_preserves_the_last_applied_allocation(self):
@@ -595,7 +514,7 @@ class BalancedReconcileTestCase(ManagerTestCase):
                             for warning in state['warnings']))
 
     def test_leaves_an_osd_unpinned_without_capacity(self):
-        epa = FakeEpa([], {0: [], 1: []}, foreign={})
+        epa = FakeEpa([], {0: [], 1: []}, configured_cpus='1-8')
         state = self.reconcile(rp.PROFILE_BALANCED, [osd(0, node=0)], epa,
                                nodes={0: [], 1: []})
         self.assertEqual(state['errors'], [])
@@ -1747,7 +1666,7 @@ class StaleAllocationTestCase(ManagerTestCase):
         self.assertTrue(any('still running' in warning
                             for warning in state['warnings']))
 
-    def test_last_removed_osd_is_cleaned_up_without_installing_epa(self):
+    def test_last_removed_osd_is_cleaned_up(self):
         self._applied('9')
         epa = FakeEpa(range(0, 16), TWO_NODES,
                       foreign={'ceph-osd.9': [0, 1], 'nova-compute': [4]})
@@ -1755,7 +1674,6 @@ class StaleAllocationTestCase(ManagerTestCase):
         self.assertEqual(state['osds'], {})
         self.assertEqual(self.cleared, ['9'])
         self.assertEqual(epa.claims, {'nova-compute': [4]})
-        self.ensure_installed.assert_not_called()
 
     def test_capacity_check_counts_released_stale_cpus(self):
         # The stale claim leaves only four CPUs on node 0 until released.
@@ -1766,257 +1684,104 @@ class StaleAllocationTestCase(ManagerTestCase):
         self.assertEqual(epa.claims, {'ceph-osd.0': list(range(0, 16))})
 
 
-class PoolManagementTestCase(ManagerTestCase):
+class ExternalEpaTestCase(ManagerTestCase):
 
-    def _assert_interrupted_activation_recovers(self, profile, offline=False):
-        self.ensure_installed.return_value = 'store'
-        epa = FakeEpa(range(0, 32), TWO_NODES)
-        running = {'alive': True, 'general': False}
-        durable = {}
-        self.kv.flush = lambda: durable.update(copy.deepcopy(self.kv.data))
-        original_wait = epa.wait_ready
-        original_list = epa.list_allocations
+    def test_managed_profile_uses_external_capacity_without_local_pool_cap(
+            self):
+        self.config['performance-profile-resources'] = (
+            '{performance: {cpus: 13}}')
+        epa = FakeEpa(range(1, 16), TWO_NODES,
+                      foreign={'nova-compute': [1, 2]})
+        with patch.object(resource_manager, 'log') as log:
+            state = self.reconcile(rp.PROFILE_PERFORMANCE, [osd(0)], epa)
+        self.assertEqual(state['errors'], [])
+        self.assertEqual(epa.claims, {'nova-compute': [1, 2],
+                                      'ceph-osd.0': list(range(3, 16))})
+        self.assertEqual(state['restarted'], ['0'])
+        self.assertFalse([c for c in log.call_args_list
+                          if 'performance-profile-resources' in c[0][0]])
 
-        def listing():
-            if not running['general']:
+    def test_unconfigured_external_pool_fences_allocation(self):
+        epa = epa_client.EpaClient()
+        probes = []
+
+        def request(payload):
+            probes.append(payload)
+            if payload.get('pool') == 'general':
                 raise epa_client.EpaRequestError(
                     'CPU pool general is not configured')
-            return original_list()
+            return {'pool': 'isolated', 'allocations': [],
+                    'supported_cpu_features': FakeEpa.FEATURES}
 
-        def wait_ready(**kwargs):
-            if not running['alive']:
-                raise epa_client.EpaUnavailable('daemon is stopped')
-            return original_wait(**kwargs)
-
-        epa.list_allocations = listing
-        epa.wait_ready = wait_ready
-
-        def interrupted(cpus):
-            # Intent must be durable before snap set commits its configuration.
-            self.assertEqual(durable.get(resource_manager.PENDING_POOL_KEY),
-                             cpus)
-            self.pool = format_cpu_list(cpus)
-            running['alive'] = not offline
-            raise resource_manager.epa_snap.SnapError('restart interrupted')
-
-        self.set_pool.side_effect = interrupted
-        first = self.reconcile(rp.PROFILE_MINIMAL, [osd(0)], epa)
-        self.assertEqual(first['errors'], ['restart interrupted'])
-        self.assertEqual(self.pool, '12-15,28-31')
-        self.assertEqual(self.kv.get(resource_manager.PENDING_POOL_KEY),
-                         parse_cpu_list(self.pool))
-        self.assertEqual(self.applied, [])
-        self.assertEqual(epa.claims, {})
-
-        def activate(cpus):
-            running.update(alive=True, general=True)
-            return self._set_pool(cpus)
-
-        # A new hook sees only flushed data, not the prior in-memory database.
-        self.kv = FakeKV()
-        self.kv.data = copy.deepcopy(durable)
-        self.ensure_installed.return_value = 'present'
-        self.set_pool.side_effect = activate
-        second = self.reconcile(profile, [osd(0)], epa)
-        self.assertEqual(second['errors'], [])
-        self.assertIsNone(self.kv.get(resource_manager.PENDING_POOL_KEY))
-        self.assertEqual(self.pools_set[0], '12-15,28-31')
-        self.assertTrue(epa.claims['ceph-osd.0'])
-        self.assertTrue(self.applied)
-        attempts = self.set_pool.call_count
-        self.reconcile(profile, [osd(0)], epa)
-        self.assertEqual(self.set_pool.call_count, attempts)
-
-    def test_interrupted_bootstrap_retries_unchanged_demand(self):
-        self._assert_interrupted_activation_recovers(rp.PROFILE_MINIMAL)
-
-    def test_interrupted_bootstrap_retries_before_pool_growth(self):
-        self._assert_interrupted_activation_recovers(rp.PROFILE_BALANCED)
-        self.assertEqual(self.pools_set, ['12-15,28-31', '8-15,28-31'])
-
-    def test_interrupted_bootstrap_retries_before_daemon_readiness(self):
-        self._assert_interrupted_activation_recovers(
-            rp.PROFILE_MINIMAL, offline=True)
-
-    def test_persistent_activation_failure_retains_intent(self):
-        self.ensure_installed.return_value = 'store'
-        self.set_pool.side_effect = resource_manager.epa_snap.SnapError(
-            'restart failed')
-        epa = FakeEpa(range(0, 32), TWO_NODES)
-        for attempt in range(2):
+        with patch.object(epa, '_request', side_effect=request):
             state = self.reconcile(rp.PROFILE_MINIMAL, [osd(0)], epa)
-            self.assertEqual(state['errors'], ['restart failed'])
-            self.assertEqual(self.kv.get(resource_manager.PENDING_POOL_KEY),
-                             parse_cpu_list('12-15,28-31'))
-            self.ensure_installed.return_value = 'present'
-        self.assertEqual(self.set_pool.call_count, 2)
+        self.assertEqual([p['action'] for p in probes],
+                         ['list_allocations', 'list_allocations'])
+        self.assertIn('CPU pool general is not configured', state['errors'][0])
+        self.assertIn('configured general CPU pool on this host',
+                      state['errors'][0])
+        status = resource_manager.assess()
+        self.assertTrue(status.blocked)
+        self.assertIn('configured general CPU pool on this host',
+                      status.message)
         self.assertEqual(self.applied, [])
-        self.assertEqual(epa.claims, {})
+        self.clear_allocation.assert_not_called()
+        self.stop_osd.assert_not_called()
 
-    def test_activation_requires_successful_pool_confirmation(self):
-        self.ensure_installed.return_value = 'store'
-        epa = FakeEpa(range(0, 32), TWO_NODES)
-        original_wait = epa.wait_ready
-
-        def wait_ready(discover=False, **kwargs):
-            if not discover:
-                raise epa_client.EpaUnsupported('pool not confirmed')
-            return original_wait(discover=True, **kwargs)
-
-        epa.wait_ready = wait_ready
-        state = self.reconcile(rp.PROFILE_MINIMAL, [osd(0)], epa)
-        self.assertEqual(state['errors'], ['pool not confirmed'])
-        self.assertEqual(self.kv.get(resource_manager.PENDING_POOL_KEY),
-                         parse_cpu_list('12-15,28-31'))
-        self.assertEqual(epa.claims, {})
-
-    def test_activation_rejects_changed_daemon_capabilities(self):
-        self.ensure_installed.return_value = 'store'
-        self.set_pool.side_effect = epa_client.EpaUnsupported(
-            'cpu-pools not supported after restart')
-        epa = FakeEpa(range(0, 32), TWO_NODES)
-        state = self.reconcile(rp.PROFILE_MINIMAL, [osd(0)], epa)
-        self.assertIn('cpu-pools not supported', state['errors'][0])
-        self.assertTrue(self.kv.get(resource_manager.PENDING_POOL_KEY))
+    def test_missing_capability_blocks_before_general_requests(self):
+        for feature in FakeEpa.FEATURES:
+            with self.subTest(feature=feature):
+                epa = epa_client.EpaClient()
+                discovery = {'pool': 'isolated', 'allocations': [],
+                             'supported_cpu_features': [
+                                 f for f in FakeEpa.FEATURES if f != feature]}
+                with patch.object(epa, '_request',
+                                  return_value=discovery) as request:
+                    state = self.reconcile(rp.PROFILE_MINIMAL, [osd(0)], epa)
+                self.assertIn('does not support ' + feature,
+                              state['errors'][0])
+                self.assertIn('Provide a compatible EPA', state['errors'][0])
+                request.assert_called_once_with({
+                    'action': 'list_allocations',
+                    'service_name': 'ceph-osd-charm',
+                })
         self.assertEqual(self.applied, [])
-        self.assertEqual(epa.claims, {})
+        self.clear_allocation.assert_not_called()
+        self.stop_osd.assert_not_called()
 
-    def test_unjournaled_pool_failure_does_not_trigger_restart(self):
-        self.kv.set(resource_manager.MANAGED_KEY, True)
-        self.pool = '12-15,28-31'
-        epa = FakeEpa(range(0, 32), TWO_NODES)
-
-        def listing():
-            raise epa_client.EpaRequestError('general pool is not configured')
-
-        epa.list_allocations = listing
-        state = self.reconcile(rp.PROFILE_MINIMAL, [osd(0)], epa)
-        self.assertEqual(state['errors'], ['general pool is not configured'])
-        self.set_pool.assert_not_called()
-        self.assertIsNone(self.kv.get(resource_manager.PENDING_POOL_KEY))
-        self.assertEqual(epa.claims, {})
-
-    def test_pending_activation_does_not_change_external_installation(self):
-        pending = [12, 13, 14, 15]
-        self.kv.set(resource_manager.PENDING_POOL_KEY, pending)
-        epa = FakeEpa(range(0, 32), TWO_NODES)
-        state = self.reconcile(rp.PROFILE_MINIMAL, [osd(0)], epa)
-        self.assertEqual(state['errors'], [])
-        self.set_pool.assert_not_called()
-        self.get_configured_pool.assert_not_called()
-        self.assertEqual(self.kv.get(resource_manager.PENDING_POOL_KEY),
-                         pending)
-
-    def test_missing_capability_does_not_create_activation_intent(self):
-        self.ensure_installed.return_value = 'store'
-        epa = FakeEpa(range(0, 32), TWO_NODES, features=[])
-        state = self.reconcile(rp.PROFILE_MINIMAL, [osd(0)], epa)
-        self.assertTrue(state['errors'])
-        self.set_pool.assert_not_called()
-        self.assertIsNone(self.kv.get(resource_manager.PENDING_POOL_KEY))
-        self.assertEqual(epa.claims, {})
-
-    def test_isolated_capacity_is_excluded_from_general_pool(self):
-        self.ensure_installed.return_value = 'store'
-        epa = FakeEpa(range(0, 32), TWO_NODES)
-        original = epa.wait_ready
-
-        def wait_ready(discover=False, **kwargs):
-            listing = original(discover=discover, **kwargs)
-            if discover:
-                listing['cpu_pool']['configured_cpus'] = '12-15,28-31'
-            return listing
-
-        epa.wait_ready = wait_ready
-        state = self.reconcile(rp.PROFILE_MINIMAL, [osd(0)], epa)
-        self.assertEqual(self.pools_set, ['8-11,24-27'])
-        self.assertEqual(state['errors'], [])
-
-    def test_pool_is_untouched_for_a_pre_existing_snap(self):
-        epa = FakeEpa(range(0, 16), TWO_NODES)
-        self.reconcile(rp.PROFILE_MINIMAL, [osd(0)], epa)
-        self.assertEqual(self.pools_set, [])
-        self.assertFalse(
-            self.kv.get(resource_manager.MANAGED_KEY, False))
-
-    def test_charm_installed_snap_gets_a_pool(self):
-        self.ensure_installed.return_value = 'store'
-        epa = FakeEpa(range(0, 32), TWO_NODES)
-        state = self.reconcile(rp.PROFILE_MINIMAL, [osd(0)], epa)
-        # 20% of each node's 16 CPUs, taken from the top of each node.
-        self.assertEqual(self.pools_set, ['12-15,28-31'])
-        self.assertTrue(state['epa']['charm-managed'])
-
-    def test_pool_grows_with_profile_demand(self):
-        self.ensure_installed.return_value = 'resource'
-        self.pool = '62-63'
-        epa = FakeEpa(range(0, 64), WIDE_NODES)
-        state = self.reconcile(rp.PROFILE_PERFORMANCE, [osd(0)], epa,
-                               nodes=WIDE_NODES)
-        self.assertEqual(state['errors'], [])
-        self.assertEqual(len(self.pools_set), 1)
-        pool = self.pools_set[0]
-        # The pre-existing CPUs 62-63 are retained, node 0 grows to 16
-        # CPUs for the OSD, and node 1 keeps its 20% floor.
-        self.assertEqual(pool, '16-31,57-63')
-
-    def test_pool_accounts_for_cpus_held_by_other_workloads(self):
-        self.ensure_installed.return_value = 'store'
-        self.pool = '14-15'
-        epa = FakeEpa(range(0, 32), TWO_NODES,
-                      foreign={'nova-compute': [14, 15]})
-        self.reconcile(rp.PROFILE_BALANCED, [osd(0)], epa)
-        # Node 0 needs 8 CPUs for the OSD plus the 2 held by the
-        # co-located workload, so the pool covers 10 CPUs there.
-        self.assertEqual(self.pools_set[0], '6-15,28-31')
-        self.assertEqual(len(epa.claims['ceph-osd.0']), 8)
-        self.assertEqual(epa.claims['nova-compute'], [14, 15])
-        self.assertNotIn(14, epa.claims['ceph-osd.0'])
-
-    def test_pool_cap_wins_over_foreign_demand(self):
-        # 16 CPUs for the OSD plus 10 held elsewhere exceeds the 75% cap
-        # of a 32 CPU node, so the profile is refused rather than the
-        # host being handed over entirely.
-        self.ensure_installed.return_value = 'store'
-        self.pool = '22-31'
-        epa = FakeEpa(range(0, 64), WIDE_NODES,
-                      foreign={'nova-compute': list(range(22, 32))})
-        state = self.reconcile(rp.PROFILE_PERFORMANCE, [osd(0)], epa,
-                               nodes=WIDE_NODES)
-        self.assertEqual(self.pools_set[0], '8-31,57-63')
-        self.assertIn('needs more CPUs', state['errors'][0])
-        self.assertNotIn('ceph-osd.0', epa.claims)
-
-    def test_pool_is_not_reconfigured_when_sufficient(self):
-        self.ensure_installed.return_value = 'store'
-        self.pool = '1-15,17-31'
-        epa = FakeEpa(range(0, 32), TWO_NODES)
-        self.reconcile(rp.PROFILE_MINIMAL, [osd(0)], epa)
-        self.assertEqual(self.pools_set, [])
-
-    def test_pool_configuration_failure_blocks(self):
-        self.ensure_installed.return_value = 'store'
-        self.set_pool.side_effect = resource_manager.epa_snap.SnapError(
-            'pool rejected')
-        epa = FakeEpa(range(0, 32), TWO_NODES)
-        state = self.reconcile(rp.PROFILE_MINIMAL, [osd(0)], epa)
-        self.assertIn('pool rejected', state['errors'][0])
-        self.assertEqual(epa.claims, {})
-
-    def test_resource_path_is_stripped(self):
-        self.resource_path = '/var/lib/juju/resources/epa/epa.snap\n'
-        epa = FakeEpa(range(0, 32), TWO_NODES)
-        self.reconcile(rp.PROFILE_MINIMAL, [osd(0)], epa)
-        self.ensure_installed.assert_called_once_with(
-            '/var/lib/juju/resources/epa/epa.snap', 'latest/stable')
-
-    def test_install_failure_blocks(self):
-        self.ensure_installed.side_effect = (
-            resource_manager.epa_snap.SnapError('no snapd'))
-        epa = FakeEpa(range(0, 32), TWO_NODES)
-        state = self.reconcile(rp.PROFILE_MINIMAL, [osd(0)], epa)
-        self.assertIn('no snapd', state['errors'][0])
+    def test_missing_socket_blocks_and_next_reconcile_retries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            epa = epa_client.EpaClient(socket_path=directory + '/epa.sock')
+            state = self.reconcile(rp.PROFILE_MINIMAL, [osd(0)], epa)
+        self.assertIn('socket', state['errors'][0])
+        self.assertIn('configured general CPU pool on this host',
+                      state['errors'][0])
         self.assertEqual(self.applied, [])
+        self.clear_allocation.assert_not_called()
+        self.stop_osd.assert_not_called()
+
+        state = self.reconcile(
+            rp.PROFILE_MINIMAL, [osd(0)], FakeEpa(range(16), TWO_NODES))
+        self.assertEqual(state['errors'], [])
+        self.assertEqual(state['restarted'], ['0'])
+
+    def test_general_listing_without_configured_cpus_fences_cleanup(self):
+        original = self.reconcile(
+            rp.PROFILE_MINIMAL, [osd(0)], FakeEpa(range(16), TWO_NODES))
+        self.applied.clear()
+        # EPA can expose a general pool with no configured CPUs in its
+        # recovery mode. This is not ready, even for best-effort profiles.
+        epa = FakeEpa([], TWO_NODES, foreign={'ceph-osd.0': [0, 1]})
+        for local_osds in ([osd(1)], []):
+            with self.subTest(local_osds=local_osds):
+                state = self.reconcile(rp.PROFILE_BALANCED, local_osds, epa)
+                self.assertIn('configured general CPU pool on this host',
+                              ' '.join(state['errors']))
+                self.assertEqual(state['osds'], original['osds'])
+                self.assertEqual(epa.claims, {'ceph-osd.0': [0, 1]})
+                self.assertEqual(self.applied, [])
+                self.clear_allocation.assert_not_called()
+                self.stop_osd.assert_not_called()
 
 
 class VerifyTestCase(ManagerTestCase):
@@ -2227,7 +1992,7 @@ class StatusReportTestCase(ManagerTestCase):
     def test_reports_applied_state(self):
         self.kv.set(resource_manager.STATE_KEY, {
             'profile': rp.PROFILE_BALANCED,
-            'epa': {'charm-managed': True},
+            'epa': {'source': 'configured', 'eligible-cpus': '0-15'},
             'osds': {'0': {'osd-id': '0', 'cores': '4-11',
                            'numa-policy': 'preferred'}},
         })
@@ -2274,6 +2039,33 @@ class StatusReportTestCase(ManagerTestCase):
         self.assertEqual(len(report['shortfalls']), 1)
         self.assertEqual(epa.claims, {})
         self.assertEqual(self.applied, [])
+
+    def test_managed_preview_reports_the_same_epa_readiness_error_as_apply(
+            self):
+        epa = FakeEpa([], TWO_NODES, configured_cpus='')
+        osds = [osd(0)]
+        report = self.report(epa, osds, dry_run=rp.PROFILE_BALANCED)
+        self.assertEqual(epa.calls, [('list',)])
+        self.assertEqual(resource_manager.get_state(), {})
+        self.assertEqual(self.applied, [])
+        self.clear_allocation.assert_not_called()
+        self.stop_osd.assert_not_called()
+
+        applied = self.reconcile(rp.PROFILE_BALANCED, osds, epa)
+        self.assertIn('configured general CPU pool on this host',
+                      ' '.join(applied['errors']))
+        self.assertEqual(report['errors'], applied['errors'])
+        self.assertEqual(report['epa']['error'], applied['errors'][0])
+        self.assertNotIn('shortfalls', report)
+
+    def test_managed_preview_reports_shortfall_for_configured_offline_pool(
+            self):
+        epa = FakeEpa([], TWO_NODES, configured_cpus='1-8')
+        report = self.report(epa, [osd(0)], dry_run=rp.PROFILE_BALANCED)
+        self.assertEqual(report['errors'], [])
+        self.assertNotIn('error', report['epa'])
+        self.assertEqual(report['epa']['eligible-cpus'], '')
+        self.assertTrue(report['shortfalls'])
 
     def test_dry_run_uses_overrides(self):
         self.config['performance-profile-resources'] = (
@@ -2655,7 +2447,7 @@ class AddressBindingTestCase(ManagerTestCase):
 
     def reconcile_with(self, profile, osds, host):
         self.config['performance-profile'] = profile
-        self.epa = epa = FakeEpa(range(0, 32), TWO_NODES)
+        epa = FakeEpa(range(0, 32), TWO_NODES)
         with patch.object(resource_manager, 'collect_osd_facts',
                           return_value=osds), \
                 patch.object(resource_manager, 'collect_host_facts',
@@ -2741,7 +2533,7 @@ class AddressBindingTestCase(ManagerTestCase):
         self.config['performance-profile'] = rp.PROFILE_BALANCED
         # Only node 0 has free CPUs, so osd.1 is allocated without NUMA
         # locality and must not bind the node 1 NICs.
-        self.epa = epa = FakeEpa(range(0, 16), TWO_NODES)
+        epa = FakeEpa(range(0, 16), TWO_NODES)
         with patch.object(resource_manager, 'collect_osd_facts',
                           return_value=[osd(1, node=1)]), \
                 patch.object(resource_manager, 'collect_host_facts',

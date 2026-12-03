@@ -123,15 +123,15 @@ class EpaContractTest(unittest.TestCase):
         self.assertNotIn('pool', self.requests[0])  # capability discovery
         self.assertTrue(all(r['pool'] == 'general' for r in self.requests[1:]))
 
-    def test_bootstrap_discovers_before_general_pool_exists(self):
+    def test_general_listing_requires_external_pool_configuration(self):
         self.pools = self.cpu_pool.CpuPools()
-        self.assertEqual(self.client.wait_ready(discover=True)['pool'],
-                         'isolated')
-        with self.assertRaises(epa_client.EpaRequestError):
+        self.assertEqual(self.client.discover()['pool'], 'isolated')
+        with self.assertRaisesRegex(epa_client.EpaRequestError,
+                                    'CPU pool general is not configured'):
             self.client.list_allocations()
         self.pools = self.cpu_pool.CpuPools('2-5')
-        self.assertEqual(epa_client.eligible_cpus(self.client.wait_ready()),
-                         [2, 3, 4, 5])
+        self.assertEqual(epa_client.eligible_cpus(
+            self.client.list_allocations()), [2, 3, 4, 5])
 
     def test_oversized_request_preserves_foreign_general_claim(self):
         self.client.allocate_cores('other-owner', 3)

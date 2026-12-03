@@ -112,14 +112,6 @@ class EpaClientTestCase(unittest.TestCase):
             'service_name': 'ceph-osd-charm',
         })
 
-    def test_supports_non_preemptive(self):
-        _, client = self.daemon([])
-        self.assertTrue(client.supports_non_preemptive(
-            {'supported_cpu_features': ['non-preemptive-allocations']}))
-        self.assertFalse(client.supports_non_preemptive(
-            {'supported_cpu_features': []}))
-        self.assertFalse(client.supports_non_preemptive({}))
-
     def test_allocate_numa_cores(self):
         daemon, client = self.daemon([{
             'version': '1.0', 'pool': 'general',
@@ -189,7 +181,7 @@ class EpaClientTestCase(unittest.TestCase):
 
     def test_discovery_before_general_pool_is_configured(self):
         daemon, client = self.daemon([])
-        self.assertEqual(client.wait_ready(discover=True)['pool'], 'isolated')
+        self.assertEqual(client.discover()['pool'], 'isolated')
         self.assertEqual(len(daemon.requests), 1)
 
     def test_old_isolated_claims_require_migration(self):
@@ -229,32 +221,6 @@ class EpaClientTestCase(unittest.TestCase):
         self.assertEqual(daemon.requests[2]['numa_node'], 0)
         self.assertEqual(daemon.requests[1]['pool'], 'general')
         self.assertEqual(daemon.requests[2]['pool'], 'general')
-
-    def test_wait_ready_returns_immediately(self):
-        daemon, client = self.daemon([{'version': '1.0', 'pool': 'general',
-                                       'supported_cpu_features': []}])
-        slept = []
-        self.assertEqual(
-            client.wait_ready(sleep=slept.append)['version'], '1.0')
-        self.assertEqual(slept, [])
-
-    def test_wait_ready_retries_until_the_daemon_binds(self):
-        # A daemon that is still rebinding its socket refuses connections.
-        client = epa_client.EpaClient(
-            socket_path='/nonexistent/epa.sock', timeout=1)
-        clock = [0]
-        attempts = []
-
-        def now():
-            return clock[0]
-
-        def sleep(interval):
-            clock[0] += interval
-            attempts.append(interval)
-
-        self.assertRaises(epa_client.EpaUnavailable, client.wait_ready,
-                          timeout=6, interval=2, now=now, sleep=sleep)
-        self.assertEqual(attempts, [2, 2, 2])
 
     def test_socket_unavailable(self):
         client = epa_client.EpaClient(
@@ -309,14 +275,6 @@ class ListingHelperTestCase(unittest.TestCase):
         self.assertEqual(epa_client.pool_source(self.LISTING), 'configured')
         self.assertEqual(epa_client.eligible_cpus({}), [])
         self.assertIsNone(epa_client.pool_source({}))
-
-    def test_claimed_by_others(self):
-        self.assertEqual(
-            epa_client.claimed_by_others(self.LISTING, ['ceph-osd.0']),
-            set([8, 9]))
-        self.assertEqual(
-            epa_client.claimed_by_others(self.LISTING, []),
-            set([4, 5, 8, 9]))
 
     def test_free_cpus_excludes_foreign_owners(self):
         self.assertEqual(
