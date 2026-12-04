@@ -967,6 +967,44 @@ class CephContext(OSContextGenerator):
         return super(CephContext, self).context_complete(ctxt)
 
 
+def resolve_vip_bind_address(vip, fallback, vip_set):
+    """Resolve a local, non-VIP address that can host a VIP."""
+    for net_type in [INTERNAL, ADMIN, PUBLIC]:
+        net_config = config(ADDRESS_MAP[net_type]['config'])
+        if net_config and is_address_in_network(net_config, vip):
+            candidate = get_address_in_network(net_config, fallback)
+            if candidate not in vip_set:
+                return candidate
+            binding = ADDRESS_MAP[net_type]['binding']
+            try:
+                candidate = network_get_primary_address(binding)
+            except (NotImplementedError, NoNetworkBinding):
+                candidate = fallback
+            if candidate not in vip_set:
+                return candidate
+
+    for net_type in [INTERNAL, ADMIN, PUBLIC]:
+        try:
+            binding = ADDRESS_MAP[net_type]['binding']
+            candidate = network_get_primary_address(binding)
+            candidate_cidr = resolve_network_cidr(candidate)
+            if (candidate not in vip_set and
+                    is_address_in_network(candidate_cidr, vip)):
+                return candidate
+        except (NotImplementedError, NoNetworkBinding):
+            continue
+
+    try:
+        vip_cidr = resolve_network_cidr(vip)
+        candidate = get_address_in_network(vip_cidr, fallback)
+        if candidate not in vip_set:
+            return candidate
+    except Exception as exc:
+        log('Unable to resolve local bind address for VIP '
+            '{}: {}'.format(vip, exc), WARNING)
+    return fallback
+
+
 class HAProxyContext(OSContextGenerator):
     """Provides half a context for the haproxy template, which describes
     all peers to be included in the cluster.  Each charm needs to include
@@ -1047,6 +1085,29 @@ class HAProxyContext(OSContextGenerator):
                         if _laddr:
                             _unit = unit.replace('/', '-')
                             cluster_hosts[laddr]['backends'][_unit] = _laddr
+
+        vip_config = config('vip')
+        vip_set = set(vip_config.split()) if vip_config else set()
+        fallback = local_address(unit_get_fallback='private-address')
+        if vip_set:
+            for vip in sorted(vip_set):
+                bind_addr = resolve_vip_bind_address(
+                    vip, fallback, vip_set)
+                if bind_addr not in vip_set:
+                    netmask = get_netmask_for_address(bind_addr)
+                    if bind_addr not in cluster_hosts:
+                        cluster_hosts[bind_addr] = {
+                            'network': "{}/{}".format(bind_addr, netmask),
+                            'backends': collections.OrderedDict([
+                                (l_unit, bind_addr),
+                            ]),
+                        }
+                    vip_netmask = get_netmask_for_address(vip)
+                    cluster_hosts[vip] = {
+                        'network': "{}/{}".format(vip, vip_netmask),
+                        'backends': collections.OrderedDict(
+                            cluster_hosts[bind_addr]['backends']),
+                    }
 
         # NOTE(jamespage) add backend based on get_relation_ip - this
         # will either be the only backend or the fallback if no acls
@@ -1264,6 +1325,18 @@ class ApacheSSLContext(OSContextGenerator):
             write_file(path=os.path.join(ssl_dir, key_filename),
                        content=b64decode(key), owner=self.user,
                        group=self.group, perms=0o640)
+            return True
+        log('Certificate or key not yet available for CN {}'.format(cn),
+            WARNING)
+        return False
+
+    def certificate_ready(self, cn):
+        ssl_dir = os.path.join('/etc/apache2/ssl/', self.service_namespace)
+        cert_path = os.path.join(
+            ssl_dir, 'cert_{}'.format(cn) if cn else 'cert')
+        key_path = os.path.join(
+            ssl_dir, 'key_{}'.format(cn) if cn else 'key')
+        return os.path.isfile(cert_path) and os.path.isfile(key_path)
 
     def configure_ca(self):
         ca_cert = get_ca_cert()
@@ -1324,24 +1397,7 @@ class ApacheSSLContext(OSContextGenerator):
         return None
 
     def _get_unmatched_vip_bind_address(self, vip, fallback, vip_set):
-        bind_address = self._get_configured_bind_address_for_vip(
-            vip, fallback, vip_set)
-        if bind_address:
-            return bind_address
-
-        bind_address = self._get_binding_address_for_vip(vip, vip_set)
-        if bind_address:
-            return bind_address
-
-        try:
-            vip_cidr = resolve_network_cidr(vip)
-            candidate = get_address_in_network(vip_cidr, fallback)
-            if candidate not in vip_set:
-                return candidate
-        except Exception as exc:
-            log('Unable to resolve local bind address for VIP '
-                '{}: {}'.format(vip, exc), WARNING)
-        return fallback
+        return resolve_vip_bind_address(vip, fallback, vip_set)
 
     def get_network_addresses(self):
         """For each network configured, return corresponding address and
@@ -1452,6 +1508,10 @@ class ApacheSSLContext(OSContextGenerator):
 
         addresses = self.get_network_addresses()
         for address, endpoint in addresses:
+            if not self.certificate_ready(endpoint):
+                log('Skipping Apache virtual host for {}, certificate or key '
+                    'is not ready'.format(endpoint), WARNING)
+                continue
             for api_port in self.external_ports:
                 ext_port = determine_apache_port(api_port,
                                                  singlenode_mode=True)

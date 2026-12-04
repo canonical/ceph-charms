@@ -172,6 +172,38 @@ class CertificateRequestTests(unittest.TestCase):
 
 class ApacheSSLContextAddressTests(unittest.TestCase):
 
+    @patch('charmhelpers.contrib.openstack.context.resolve_network_cidr')
+    @patch('charmhelpers.contrib.openstack.context.is_address_in_network')
+    @patch('charmhelpers.contrib.openstack.context'
+           '.network_get_primary_address')
+    @patch('charmhelpers.contrib.openstack.context.config')
+    def test_resolve_vip_bind_address_uses_unit_ip(
+            self, config, network_get_primary_address,
+            is_address_in_network, resolve_network_cidr):
+        def _config(key):
+            if key == 'vip':
+                return '192.168.99.51'
+            if key == 'os-public-network':
+                return None
+            if key == 'os-admin-network':
+                return None
+            if key == 'os-internal-network':
+                return None
+            return None
+
+        config.side_effect = _config
+        network_get_primary_address.return_value = '192.168.99.206'
+        resolve_network_cidr.return_value = '192.168.96.0/21'
+        is_address_in_network.return_value = True
+
+        address = os_context.resolve_vip_bind_address(
+            '192.168.99.51',
+            '10.0.0.10',
+            {'192.168.99.51'},
+        )
+
+        self.assertEqual('192.168.99.206', address)
+
     @patch('charmhelpers.contrib.openstack.context.log')
     @patch('charmhelpers.contrib.openstack.context.resolve_addresses')
     @patch('charmhelpers.contrib.openstack.context.resolve_address')
