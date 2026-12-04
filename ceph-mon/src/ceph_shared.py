@@ -45,12 +45,9 @@ class CephMonInfo(framework.Object):
     def _get_related_unit_data(
         self, reltype: str
     ) -> Dict[model.Unit, model.RelationDataContent]:
-        rel_units = [
-            unit for rel in self.relations[reltype] for unit in rel.units
-        ]
         rel_data = {}
         for rel in self.relations[reltype]:
-            for unit in rel_units:
+            for unit in rel.units:
                 rel_data[unit] = rel.data.get(unit, {})
         return rel_data
 
