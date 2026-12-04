@@ -27,7 +27,7 @@ applications:
     num_units: 3
     options:
       monitor-count: 3
-      source: distro
+      source: ppa:lmlogiudice/ceph-lp2166817-proposed
     to:
       - '0'
       - '1'
@@ -38,7 +38,7 @@ applications:
     num_units: 3
     channel: tentacle/edge
     options:
-      source: distro
+      source: ppa:lmlogiudice/ceph-lp2166817-proposed
     storage:
       osd-devices: 'loop,8G'
     to:

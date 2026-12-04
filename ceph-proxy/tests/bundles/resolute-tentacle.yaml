@@ -26,7 +26,7 @@ applications:
     storage:
       osd-devices: 'loop,4G'
     options:
-      source: distro
+      source: ppa:lmlogiudice/ceph-lp2166817-proposed
     to:
       - '0'
       - '1'
@@ -38,7 +38,7 @@ applications:
     num_units: 3
     options:
       expected-osd-count: 3
-      source: distro
+      source: ppa:lmlogiudice/ceph-lp2166817-proposed
     channel: tentacle/edge
     to:
       - '3'
@@ -74,14 +74,14 @@ applications:
     num_units: 1
     channel: tentacle/edge
     options:
-      source: distro
+      source: ppa:lmlogiudice/ceph-lp2166817-proposed
 
   ceph-fs:
     charm: ch:ceph-fs
     channel: tentacle/edge
     num_units: 1
     options:
-      source: distro
+      source: ppa:lmlogiudice/ceph-lp2166817-proposed
     to:
       - '2'
 

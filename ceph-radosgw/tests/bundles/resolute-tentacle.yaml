@@ -1,5 +1,5 @@
 options:
-  source: &source distro
+  source: &source ppa:lmlogiudice/ceph-lp2166817-proposed
 
 default-base: ubuntu@26.04
 
