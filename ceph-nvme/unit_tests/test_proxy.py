@@ -46,6 +46,38 @@ class MockGmap:
             raise TypeError()
 
 
+def _mp_spdk(sock, cmds):
+    spdk = utils.MockSPDK(sock, cmds)
+    while True:
+        try:
+            spdk.loop()
+        except Exception:
+            break
+
+
+def _mp_proxy(out, sock_path, cmap_cls, local_port, local_state):
+    wdir = tempfile.TemporaryDirectory()
+    wname = wdir.name
+    config_path = os.path.join(wname, 'config.json')
+
+    with open(config_path, 'w') as file:
+        conf = {'proxy-port': local_port, 'pool': 'xpool',
+                'node-id': 'nx', 'discovery-port': 8009}
+        file.write(json.dumps(conf))
+        file.flush()
+
+        lstate = local_state
+        if lstate is not None:
+            with open(os.path.join(wname, 'local.json'), 'w') as file:
+                if not isinstance(lstate, str):
+                    lstate = json.dumps(lstate)
+                file.write(lstate)
+
+        p = proxy.Proxy(config_path, sock_path, cmap_cls)
+        out.append(1)
+        p.serve()
+
+
 class TestBase(unittest.TestCase):
     GMAP_CLS = None
     LOCAL_STATE = None
@@ -64,42 +96,15 @@ class TestBase(unittest.TestCase):
         rpc_sock.bind(self.sock_path)
         rpc_sock.listen(1)
 
-        def _mp_spdk(sock, cmds):
-            spdk = utils.MockSPDK(sock, cmds)
-            while True:
-                try:
-                    spdk.loop()
-                except Exception:
-                    break
-
-        def _mp_proxy(out):
-            wdir = tempfile.TemporaryDirectory()
-            wname = wdir.name
-            config_path = os.path.join(wname, 'config.json')
-
-            with open(config_path, 'w') as file:
-                conf = {'proxy-port': self.LOCAL_PORT, 'pool': 'xpool',
-                        'node-id': 'nx', 'discovery-port': 8009}
-                file.write(json.dumps(conf))
-
-            lstate = self.LOCAL_STATE
-            if lstate is not None:
-                with open(os.path.join(wname, 'local.json'), 'w') as file:
-                    if not isinstance(lstate, str):
-                        lstate = json.dumps(lstate)
-                    file.write(lstate)
-
-            p = proxy.Proxy(config_path, self.sock_path, self.GMAP_CLS)
-            out.append(1)
-            p.serve()
-
         mgr = multiprocessing.Manager()
         out = mgr.list()
 
         self.spdk = multiprocessing.Process(target=_mp_spdk,
                                             args=(rpc_sock, self.PRE_CMDS))
         self.spdk.start()
-        self.proxy = multiprocessing.Process(target=_mp_proxy, args=(out,))
+        self.proxy = multiprocessing.Process(target=_mp_proxy,
+                                             args=(out, self.sock_path, self.GMAP_CLS,
+                                                   self.LOCAL_PORT, self.LOCAL_STATE))
         self.proxy.start()
         self.local_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.local_sock.bind(('127.0.0.1', 0))
