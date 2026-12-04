@@ -99,6 +99,7 @@ from charmhelpers.contrib.openstack.neutron import (
 )
 from charmhelpers.contrib.openstack.ip import (
     resolve_address,
+    resolve_addresses,
     INTERNAL,
     ADMIN,
     PUBLIC,
@@ -111,9 +112,11 @@ from charmhelpers.contrib.network.ip import (
     get_ipv6_addr,
     get_netmask_for_address,
     format_ipv6_addr,
+    is_address_in_network,
     is_bridge_member,
     is_ipv6_disabled,
     get_relation_ip,
+    resolve_network_cidr,
 )
 from charmhelpers.contrib.openstack.utils import (
     config_flags_parser,
@@ -964,6 +967,44 @@ class CephContext(OSContextGenerator):
         return super(CephContext, self).context_complete(ctxt)
 
 
+def resolve_vip_bind_address(vip, fallback, vip_set):
+    """Resolve a local, non-VIP address that can host a VIP."""
+    for net_type in [INTERNAL, ADMIN, PUBLIC]:
+        net_config = config(ADDRESS_MAP[net_type]['config'])
+        if net_config and is_address_in_network(net_config, vip):
+            candidate = get_address_in_network(net_config, fallback)
+            if candidate not in vip_set:
+                return candidate
+            binding = ADDRESS_MAP[net_type]['binding']
+            try:
+                candidate = network_get_primary_address(binding)
+            except (NotImplementedError, NoNetworkBinding):
+                candidate = fallback
+            if candidate not in vip_set:
+                return candidate
+
+    for net_type in [INTERNAL, ADMIN, PUBLIC]:
+        try:
+            binding = ADDRESS_MAP[net_type]['binding']
+            candidate = network_get_primary_address(binding)
+            candidate_cidr = resolve_network_cidr(candidate)
+            if (candidate not in vip_set and
+                    is_address_in_network(candidate_cidr, vip)):
+                return candidate
+        except (NotImplementedError, NoNetworkBinding):
+            continue
+
+    try:
+        vip_cidr = resolve_network_cidr(vip)
+        candidate = get_address_in_network(vip_cidr, fallback)
+        if candidate not in vip_set:
+            return candidate
+    except Exception as exc:
+        log('Unable to resolve local bind address for VIP '
+            '{}: {}'.format(vip, exc), WARNING)
+    return fallback
+
+
 class HAProxyContext(OSContextGenerator):
     """Provides half a context for the haproxy template, which describes
     all peers to be included in the cluster.  Each charm needs to include
@@ -982,6 +1023,28 @@ class HAProxyContext(OSContextGenerator):
         self.address_types = address_types
         self.singlenode_mode = singlenode_mode
         self.exporter_stats_port = exporter_stats_port
+
+    def _get_backend_address(self, binding, cidr_network=None):
+        """Return a local address for HAProxy, never a configured VIP."""
+        address = get_relation_ip(binding, cidr_network)
+        vip_config = config('vip')
+        vip_set = set(vip_config.split()) if vip_config else set()
+        if address not in vip_set:
+            return address
+
+        try:
+            address = network_get_primary_address(binding)
+        except (NotImplementedError, NoNetworkBinding):
+            log('Unable to resolve primary address for HAProxy binding {}; '
+                'falling back to the private address'.format(binding),
+                WARNING)
+            address = local_address(unit_get_fallback='private-address')
+
+        if address in vip_set:
+            raise ValueError(
+                'Unable to resolve a non-VIP HAProxy backend address for '
+                'binding {}'.format(binding))
+        return address
 
     def __call__(self):
         if not os.path.isdir(HAPROXY_RUN_DIR):
@@ -1003,8 +1066,8 @@ class HAProxyContext(OSContextGenerator):
             else:
                 _addr_map_type = addr_type
             # Network spaces aware
-            laddr = get_relation_ip(ADDRESS_MAP[_addr_map_type]['binding'],
-                                    config(cfg_opt))
+            laddr = self._get_backend_address(
+                ADDRESS_MAP[_addr_map_type]['binding'], config(cfg_opt))
             if laddr:
                 netmask = get_netmask_for_address(laddr)
                 cluster_hosts[laddr] = {
@@ -1023,11 +1086,34 @@ class HAProxyContext(OSContextGenerator):
                             _unit = unit.replace('/', '-')
                             cluster_hosts[laddr]['backends'][_unit] = _laddr
 
+        vip_config = config('vip')
+        vip_set = set(vip_config.split()) if vip_config else set()
+        fallback = local_address(unit_get_fallback='private-address')
+        if vip_set:
+            for vip in sorted(vip_set):
+                bind_addr = resolve_vip_bind_address(
+                    vip, fallback, vip_set)
+                if bind_addr not in vip_set:
+                    netmask = get_netmask_for_address(bind_addr)
+                    if bind_addr not in cluster_hosts:
+                        cluster_hosts[bind_addr] = {
+                            'network': "{}/{}".format(bind_addr, netmask),
+                            'backends': collections.OrderedDict([
+                                (l_unit, bind_addr),
+                            ]),
+                        }
+                    vip_netmask = get_netmask_for_address(vip)
+                    cluster_hosts[vip] = {
+                        'network': "{}/{}".format(vip, vip_netmask),
+                        'backends': collections.OrderedDict(
+                            cluster_hosts[bind_addr]['backends']),
+                    }
+
         # NOTE(jamespage) add backend based on get_relation_ip - this
         # will either be the only backend or the fallback if no acls
         # match in the frontend
         # Network spaces aware
-        addr = get_relation_ip('cluster')
+        addr = self._get_backend_address('cluster')
         cluster_hosts[addr] = {}
         netmask = get_netmask_for_address(addr)
         cluster_hosts[addr] = {
@@ -1239,6 +1325,18 @@ class ApacheSSLContext(OSContextGenerator):
             write_file(path=os.path.join(ssl_dir, key_filename),
                        content=b64decode(key), owner=self.user,
                        group=self.group, perms=0o640)
+            return True
+        log('Certificate or key not yet available for CN {}'.format(cn),
+            WARNING)
+        return False
+
+    def certificate_ready(self, cn):
+        ssl_dir = os.path.join('/etc/apache2/ssl/', self.service_namespace)
+        cert_path = os.path.join(
+            ssl_dir, 'cert_{}'.format(cn) if cn else 'cert')
+        key_path = os.path.join(
+            ssl_dir, 'key_{}'.format(cn) if cn else 'key')
+        return os.path.isfile(cert_path) and os.path.isfile(key_path)
 
     def configure_ca(self):
         ca_cert = get_ca_cert()
@@ -1257,6 +1355,49 @@ class ApacheSSLContext(OSContextGenerator):
                         cns.append(k.lstrip('ssl_key_'))
 
         return sorted(list(set(cns)))
+
+    def _get_network_bind_address(self, net_type, fallback, vip_set):
+        net_config = config(ADDRESS_MAP[net_type]['config'])
+        binding = ADDRESS_MAP[net_type]['binding']
+        if net_config:
+            address = get_address_in_network(net_config, fallback)
+        else:
+            try:
+                address = network_get_primary_address(binding)
+            except (NotImplementedError, NoNetworkBinding):
+                address = fallback
+
+        if address in vip_set:
+            try:
+                address = network_get_primary_address(binding)
+            except (NotImplementedError, NoNetworkBinding):
+                address = fallback
+        return address
+
+    def _get_configured_bind_address_for_vip(
+            self, vip, fallback, vip_set):
+        for net_type in [INTERNAL, ADMIN, PUBLIC]:
+            net_config = config(ADDRESS_MAP[net_type]['config'])
+            if net_config and is_address_in_network(net_config, vip):
+                return self._get_network_bind_address(
+                    net_type, fallback, vip_set)
+        return None
+
+    def _get_binding_address_for_vip(self, vip, vip_set):
+        for net_type in [INTERNAL, ADMIN, PUBLIC]:
+            try:
+                binding = ADDRESS_MAP[net_type]['binding']
+                candidate = network_get_primary_address(binding)
+                candidate_cidr = resolve_network_cidr(candidate)
+                if (candidate not in vip_set and
+                        is_address_in_network(candidate_cidr, vip)):
+                    return candidate
+            except (NotImplementedError, NoNetworkBinding):
+                continue
+        return None
+
+    def _get_unmatched_vip_bind_address(self, vip, fallback, vip_set):
+        return resolve_vip_bind_address(vip, fallback, vip_set)
 
     def get_network_addresses(self):
         """For each network configured, return corresponding address and
@@ -1281,31 +1422,44 @@ class ApacheSSLContext(OSContextGenerator):
              ...]
         """
         addresses = []
+        vips_config = config('vip')
+        vip_set = set(vips_config.split()) if vips_config else set()
+        fallback = local_address(unit_get_fallback="private-address")
+
         for net_type in [INTERNAL, ADMIN, PUBLIC]:
-            net_config = config(ADDRESS_MAP[net_type]['config'])
             # NOTE(jamespage): Fallback must always be private address
             #                  as this is used to bind services on the
             #                  local unit.
-            fallback = local_address(unit_get_fallback="private-address")
-            if net_config:
-                addr = get_address_in_network(net_config,
-                                              fallback)
+            addr = self._get_network_bind_address(
+                net_type, fallback, vip_set)
+
+            endpoint_addresses = resolve_addresses(net_type)
+            if endpoint_addresses:
+                for endpoint_address in endpoint_addresses:
+                    addresses.append((addr, endpoint_address))
             else:
-                try:
-                    addr = network_get_primary_address(
-                        ADDRESS_MAP[net_type]['binding']
-                    )
-                except (NotImplementedError, NoNetworkBinding):
-                    addr = fallback
+                endpoint = resolve_address(net_type)
+                addresses.append((addr, endpoint))
 
-            endpoint = resolve_address(net_type)
-            addresses.append((addr, endpoint))
+        # Ensure ALL configured VIPs have a VirtualHost entry even when
+        # their network is not associated with any endpoint type binding
+        # or os-*-network config.  This covers environments where the
+        # number of VIPs exceeds the number of endpoint types.
+        if vip_set and is_clustered():
+            covered_endpoints = {ep for _, ep in addresses}
+            for vip in sorted(vip_set - covered_endpoints):
+                bind_addr = self._get_unmatched_vip_bind_address(
+                    vip, fallback, vip_set)
+                addresses.append((bind_addr, vip))
 
-        # Log the set of addresses to have a trail log and capture if tuples
-        # change over time in the same unit (LP: #1952414).
-        sorted_addresses = sorted(set(addresses))
-        log('get_network_addresses: {}'.format(sorted_addresses))
-        return sorted_addresses
+        # Preserve insertion order for deterministic rendering while
+        # removing duplicates.
+        unique_addresses = list(dict.fromkeys(addresses))
+
+        # Log the set of addresses to have a trail log and capture if
+        # tuples change over time in the same unit (LP: #1952414).
+        log('get_network_addresses: {}'.format(unique_addresses))
+        return unique_addresses
 
     def __call__(self):
         if isinstance(self.external_ports, str):
@@ -1335,13 +1489,29 @@ class ApacheSSLContext(OSContextGenerator):
                     self.configure_cert(cn)
             else:
                 # Expect cert/key provided in config (currently assumed that ca
-                # uses ip for cn)
+                # uses ip for cn).  Configure certs for all resolved
+                # addresses and all configured VIPs so that every
+                # advertised address gets a certificate.
+                cns_done = set()
                 for net_type in (INTERNAL, ADMIN, PUBLIC):
-                    cn = resolve_address(endpoint_type=net_type)
-                    self.configure_cert(cn)
+                    for cn in resolve_addresses(endpoint_type=net_type):
+                        if cn not in cns_done:
+                            self.configure_cert(cn)
+                            cns_done.add(cn)
+                # Also cover VIPs not matched by any endpoint type.
+                vips_config = config('vip')
+                if vips_config:
+                    for cn in vips_config.split():
+                        if cn not in cns_done:
+                            self.configure_cert(cn)
+                            cns_done.add(cn)
 
         addresses = self.get_network_addresses()
         for address, endpoint in addresses:
+            if not self.certificate_ready(endpoint):
+                log('Skipping Apache virtual host for {}, certificate or key '
+                    'is not ready'.format(endpoint), WARNING)
+                continue
             for api_port in self.external_ports:
                 ext_port = determine_apache_port(api_port,
                                                  singlenode_mode=True)
