@@ -103,8 +103,10 @@ class TestBase(unittest.TestCase):
                                             args=(rpc_sock, self.PRE_CMDS))
         self.spdk.start()
         self.proxy = multiprocessing.Process(target=_mp_proxy,
-                                             args=(out, self.sock_path, self.GMAP_CLS,
-                                                   self.LOCAL_PORT, self.LOCAL_STATE))
+                                             args=(out, self.sock_path,
+                                                   self.GMAP_CLS,
+                                                   self.LOCAL_PORT,
+                                                   self.LOCAL_STATE))
         self.proxy.start()
         self.local_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.local_sock.bind(('127.0.0.1', 0))
