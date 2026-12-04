@@ -97,11 +97,25 @@ class ApacheSSLContext(context.ApacheSSLContext):
         normalised = rgw_hostname.normalise_rgw_public_hostnames(hostnames)
         if (cn and parsed and
                 rgw_hostname.normalise_rgw_public_hostnames(cn) == normalised):
+            ready = True
             for hostname in parsed:
-                super(ApacheSSLContext, self).configure_cert(hostname)
-            return
+                if not super(ApacheSSLContext, self).configure_cert(hostname):
+                    ready = False
+            return ready
 
-        super(ApacheSSLContext, self).configure_cert(cn)
+        return super(ApacheSSLContext, self).configure_cert(cn)
+
+    def certificate_ready(self, cn):
+        hostnames = config('os-public-hostname')
+        parsed = rgw_hostname.parse_rgw_public_hostnames(hostnames)
+        normalised = rgw_hostname.normalise_rgw_public_hostnames(hostnames)
+        if (cn and parsed and
+                rgw_hostname.normalise_rgw_public_hostnames(cn) == normalised):
+            return all(
+                super(ApacheSSLContext, self).certificate_ready(hostname)
+                for hostname in parsed
+            )
+        return super(ApacheSSLContext, self).certificate_ready(cn)
 
     def __call__(self):
         self.external_ports = [utils.listen_port()]

@@ -48,6 +48,11 @@ class HAProxyContextTests(CharmTestCase):
 
     @patch('ceph_radosgw_context.https')
     @patch('charmhelpers.contrib.openstack.context.is_ipv6_disabled')
+    @patch('charmhelpers.contrib.openstack.context.local_address',
+           return_value='10.0.0.20')
+    @patch('charmhelpers.contrib.openstack.context'
+           '.network_get_primary_address',
+           return_value='10.0.0.20')
     @patch('charmhelpers.contrib.openstack.context.get_relation_ip')
     @patch('charmhelpers.contrib.openstack.context.mkdir')
     @patch('charmhelpers.contrib.openstack.context.local_unit')
@@ -57,6 +62,7 @@ class HAProxyContextTests(CharmTestCase):
     @patch('charmhelpers.contrib.hahelpers.cluster.relation_ids')
     def test_ctxt(self, _harelation_ids, _ctxtrelation_ids, _haconfig,
                   _ctxtconfig, _local_unit, _mkdir, _get_relation_ip,
+                  _network_get_primary_address, _local_address,
                   _is_ipv6_disabled, _mock_https):
         _mock_https.return_value = False
         _get_relation_ip.return_value = '10.0.0.10'
@@ -79,6 +85,11 @@ class HAProxyContextTests(CharmTestCase):
 
     @patch('ceph_radosgw_context.https')
     @patch('charmhelpers.contrib.openstack.context.is_ipv6_disabled')
+    @patch('charmhelpers.contrib.openstack.context.local_address',
+           return_value='10.0.0.20')
+    @patch('charmhelpers.contrib.openstack.context'
+           '.network_get_primary_address',
+           return_value='10.0.0.20')
     @patch('charmhelpers.contrib.openstack.context.get_relation_ip')
     @patch('charmhelpers.contrib.openstack.context.mkdir')
     @patch('charmhelpers.contrib.openstack.context.local_unit')
@@ -89,6 +100,7 @@ class HAProxyContextTests(CharmTestCase):
     def test_ctxt_haproxy_tuning(self, _harelation_ids, _ctxtrelation_ids,
                                  _haconfig, _ctxtconfig, _local_unit,
                                  _mkdir, _get_relation_ip,
+                                 _network_get_primary_address, _local_address,
                                  _is_ipv6_disabled, _mock_https):
         _mock_https.return_value = False
         _get_relation_ip.return_value = '10.0.0.10'
@@ -803,6 +815,15 @@ class ApacheContextTest(CharmTestCase):
         context.ApacheSSLContext().configure_cert('10.0.0.10')
 
         mock_configure_cert.assert_called_once_with('10.0.0.10')
+
+    @patch('charmhelpers.contrib.openstack.context.os.path.isfile')
+    def test_certificate_ready_requires_cert_and_key(self, isfile):
+        isfile.side_effect = lambda path: path.endswith('cert_10.0.0.10')
+
+        ready = context.ApacheSSLContext().certificate_ready(
+            '10.0.0.10')
+
+        self.assertFalse(ready)
 
     @patch('charmhelpers.contrib.openstack.context.config')
     def test_certificate_relation_takes_precedence_over_static_cert(
