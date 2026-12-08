@@ -65,7 +65,7 @@ jobs:
   build:
     needs: modifiedparts
     name: Build the charm
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: ${{ needs.modifiedparts.outputs.parts != '[]' }}
     strategy:
       matrix:
@@ -239,7 +239,7 @@ jobs:
         run: sudo snap install juju --channel 3.6/stable
 
       - name: Install dependencies
-        run: sudo apt-get -qq install jq
+        run: sudo apt-get -qq install jq python3-yaml
 
       - name: Cleanup Docker
         run: bash ./ceph-mon/tests/workflow_assets/ci_helpers.sh cleanup_docker
@@ -267,11 +267,16 @@ jobs:
         run: |
           set -eux
           mv ~/artifacts/ceph-mon.charm ./ceph-mon.charm
-          juju add-model ceph-cos-test
+          # Use the same pre-install Ceph pin as the Zaza models.
+          /usr/bin/python3 -c 'import sys, yaml; yaml.safe_dump(yaml.safe_load(sys.stdin)["model_settings"], sys.stdout)' \
+            < tests/configs/dot.zaza.yaml > ceph-model.yaml
+          juju add-model ceph-cos-test --config ceph-model.yaml
           juju deploy ./ceph-mon/tests/workflow_assets/ceph-cos.yaml
           juju wait-for application ceph-mon --query='forEach(units, unit => unit.workload-status=="active" && unit.agent-status=="idle")' --timeout=20m
           juju wait-for application ceph-osd --query='forEach(units, unit => unit.workload-status=="active" && unit.agent-status=="idle")' --timeout=20m
           juju status
+          juju ssh ceph-mon/0 -- apt-cache policy ceph-common | tee ceph-common.policy
+          grep -Fx '  Installed: 19.2.6-0ubuntu0.24.04.2' ceph-common.policy
 
       - name: Integrate Ceph with COS via ${{ matrix.agent }}
         run: |
