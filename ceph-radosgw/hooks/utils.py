@@ -142,9 +142,11 @@ def resource_map():
 
     resource_map[CEPH_CONF]['services'] = [service_name()]
 
-    if any([config('mpm-max-request-workers'),
-            config('mpm-server-limit'),
-            config('mpm-threads-per-child')]):
+    # Always manage mpm_event.conf when Apache is installed so that resetting
+    # the mpm-* options re-renders the distro defaults instead of leaving the
+    # previously tuned file in place. Apache is only installed with TLS
+    # enabled, so skip this when its configuration directory is absent.
+    if os.path.isdir(os.path.dirname(APACHE_MPM_EVENT_CONF)):
         resource_map[APACHE_MPM_EVENT_CONF] = {
             'contexts': [context.ApacheMPMEventContext()],
             'services': ['apache2'],
