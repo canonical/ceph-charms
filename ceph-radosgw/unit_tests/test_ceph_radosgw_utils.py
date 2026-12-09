@@ -12,12 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import re
+
 from unittest.mock import (
     patch,
     MagicMock,
 )
 
+import jinja2
+
 import utils
+
+from charmhelpers.contrib.openstack import context as os_context
 
 from test_utils import CharmTestCase
 
@@ -87,21 +94,74 @@ class CephRadosGWUtilTests(CharmTestCase):
             utils.resume_unit_helper('random-config')
             prh.assert_called_once_with(utils.resume_unit, 'random-config')
 
+    @patch('os.path.isdir')
     @patch.object(utils, 'service_name')
-    def test_resource_map_mpm_event_absent_by_default(self, mock_service_name):
+    def test_resource_map_mpm_event_absent_without_apache(
+            self, mock_service_name, mock_isdir):
         mock_service_name.return_value = 'radosgw@localhost'
+        mock_isdir.return_value = False
         self.https.return_value = False
+        self.test_config.set('mpm-max-request-workers', 400)
         resources = utils.resource_map()
         self.assertNotIn(utils.APACHE_MPM_EVENT_CONF, resources.keys())
 
+    @patch('os.path.isdir')
+    @patch.object(utils, 'service_name')
+    def test_resource_map_mpm_event_present_by_default(
+            self, mock_service_name, mock_isdir):
+        # Always managed when Apache is installed so that resetting the
+        # options re-renders the distro defaults.
+        mock_service_name.return_value = 'radosgw@localhost'
+        mock_isdir.return_value = True
+        self.https.return_value = False
+        resources = utils.resource_map()
+        self.assertIn(utils.APACHE_MPM_EVENT_CONF, resources.keys())
+
+    @patch('os.path.isdir')
     @patch.object(utils, 'service_name')
     def test_resource_map_mpm_event_present_when_configured(
-            self, mock_service_name):
+            self, mock_service_name, mock_isdir):
         mock_service_name.return_value = 'radosgw@localhost'
+        mock_isdir.return_value = True
         self.https.return_value = False
         self.test_config.set('mpm-max-request-workers', 400)
         resources = utils.resource_map()
         self.assertIn(utils.APACHE_MPM_EVENT_CONF, resources.keys())
+
+    def _render_mpm_event_conf(self):
+        """Render mpm_event.conf from the current resource map contexts."""
+        entry = utils.resource_map()[utils.APACHE_MPM_EVENT_CONF]
+        ctxt = {}
+        for generator in entry['contexts']:
+            ctxt.update(generator())
+        template = os.path.join(
+            os.path.dirname(os_context.__file__),
+            'templates', 'mpm_event.conf')
+        with open(template) as f:
+            return jinja2.Template(f.read()).render(**ctxt)
+
+    @patch.object(os_context, 'config')
+    @patch('os.path.isdir')
+    @patch.object(utils, 'service_name')
+    def test_mpm_event_conf_reset_restores_defaults(
+            self, mock_service_name, mock_isdir, mock_ctxt_config):
+        # Resetting mpm-max-request-workers must re-render
+        # mpm_event.conf with the distro default instead of leaving the
+        # previously tuned value in place.
+        mock_service_name.return_value = 'radosgw@localhost'
+        mock_isdir.return_value = True
+        self.https.return_value = True
+        mock_ctxt_config.side_effect = self.test_config.get
+
+        self.test_config.set('mpm-max-request-workers', 400)
+        self.assertRegex(
+            self._render_mpm_event_conf(),
+            re.compile(r'^\s*MaxRequestWorkers\s+400\s*$', re.M))
+
+        self.test_config.set('mpm-max-request-workers', None)
+        self.assertRegex(
+            self._render_mpm_event_conf(),
+            re.compile(r'^\s*MaxRequestWorkers\s+150\s*$', re.M))
 
     @patch.object(utils, 'services')
     def test_pause_resume_helper(self, services):
