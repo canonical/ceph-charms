@@ -448,27 +448,42 @@ class CephRadosGWTests(CharmTestCase):
                                          _is_clustered, _leader_get):
         self.related_units = ['unit/0']
         _config.side_effect = self.test_config.get
-        self.test_config.set('os-public-hostname', 'files.example.com')
         _unit_get.return_value = 'myserv'
         _is_clustered.return_value = False
-        _leader_get.return_value = 'False'
-        self.listen_port.return_value = 80
-        ceph_hooks.identity_joined(relid='rid')
-        self.relation_set.assert_has_calls([
-            call(swift_service='swift',
-                 swift_region='RegionOne',
-                 swift_public_url='http://files.example.com:80/swift/v1',
-                 swift_internal_url='http://myserv:80/swift/v1',
-                 swift_admin_url='http://myserv:80/swift',
-                 requested_roles='Member,member,Admin',
-                 relation_id='rid'),
-            call(s3_service='s3',
-                 s3_region='RegionOne',
-                 s3_public_url='http://files.example.com:80/',
-                 s3_internal_url='http://myserv:80/',
-                 s3_admin_url='http://myserv:80/',
-                 relation_id='rid')
-        ])
+        self.CONFIGS.complete_contexts.return_value = ['https']
+        self.listen_port.return_value = 443
+        cases = [
+            ('files.example.com', 'files.example.com', 'False', '/swift/v1'),
+            (' , z.example.com, a.example.com, z.example.com, ',
+             'z.example.com', 'False', '/swift/v1'),
+            ('rgw.example.com,s3.example.com', 'rgw.example.com', 'True',
+             '/swift/v1/AUTH_$(project_id)s'),
+            ('2001:db8::1, a.example.com', '[2001:db8::1]', 'False',
+             '/swift/v1'),
+            (' , ', 'myserv', 'False', '/swift/v1'),
+        ]
+        for hosts, advertised, namespaced, path in cases:
+            with self.subTest(hosts=hosts):
+                self.test_config.set('os-public-hostname', hosts)
+                _leader_get.return_value = namespaced
+                self.relation_set.reset_mock()
+                ceph_hooks.identity_joined(relid='rid')
+                public = 'https://{}:443'.format(advertised)
+                self.relation_set.assert_has_calls([
+                    call(swift_service='swift',
+                         swift_region='RegionOne',
+                         swift_public_url=public + path,
+                         swift_internal_url='https://myserv:443' + path,
+                         swift_admin_url='https://myserv:443/swift',
+                         requested_roles='Member,member,Admin',
+                         relation_id='rid'),
+                    call(s3_service='s3',
+                         s3_region='RegionOne',
+                         s3_public_url=public + '/',
+                         s3_internal_url='https://myserv:443/',
+                         s3_admin_url='https://myserv:443/',
+                         relation_id='rid')
+                ])
 
     @patch.object(ceph_hooks, 'identity_joined')
     def test_identity_changed(self, mock_identity_joined):
