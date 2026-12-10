@@ -73,11 +73,13 @@ from charmhelpers.core.host import (
     service_stop,
 )
 from charmhelpers.contrib.network.ip import (
+    format_ipv6_addr,
     get_relation_ip,
 )
 from charmhelpers.contrib.openstack.context import ADDRESS_TYPES
 from charmhelpers.contrib.openstack.ip import (
     canonical_url,
+    resolve_address,
     PUBLIC, INTERNAL, ADMIN,
 )
 from charmhelpers.contrib.storage.linux.ceph import (
@@ -417,6 +419,18 @@ def gateway_relation():
                  port=listen_port())
 
 
+def _keystone_public_base_url():
+    """Select the first resolved public hostname for the Keystone catalog."""
+    url = canonical_url(CONFIGS, PUBLIC)
+    scheme, _, authority = url.partition('://')
+    if ',' not in authority and authority == authority.strip():
+        return url
+
+    hosts = rgw_hostname.parse_rgw_public_hostnames(authority)
+    host = hosts[0] if hosts else resolve_address(PUBLIC, override=False)
+    return '{}://{}'.format(scheme, format_ipv6_addr(host) or host)
+
+
 @hooks.hook('identity-service-relation-joined')
 def identity_joined(relid=None):
     if cmp_pkgrevno('radosgw', '0.55') < 0:
@@ -424,17 +438,18 @@ def identity_joined(relid=None):
         sys.exit(1)
 
     port = listen_port()
+    public_base = _keystone_public_base_url()
     admin_url = '%s:%i/swift' % (canonical_url(CONFIGS, ADMIN), port)
     if leader_get('namespace_tenants') == 'True':
         internal_url = '%s:%s/swift/v1/AUTH_$(project_id)s' % \
             (canonical_url(CONFIGS, INTERNAL), port)
         public_url = '%s:%s/swift/v1/AUTH_$(project_id)s' % \
-            (canonical_url(CONFIGS, PUBLIC), port)
+            (public_base, port)
     else:
         internal_url = '%s:%s/swift/v1' % \
             (canonical_url(CONFIGS, INTERNAL), port)
         public_url = '%s:%s/swift/v1' % \
-            (canonical_url(CONFIGS, PUBLIC), port)
+            (public_base, port)
     roles = [x for x in [config('operator-roles'), config('admin-roles')] if x]
     requested_roles = ''
     if roles:
@@ -457,8 +472,7 @@ def identity_joined(relid=None):
     if cmp_pkgrevno('radosgw', '12.2') >= 0:
         relation_set(s3_service='s3',
                      s3_region=config('region'),
-                     s3_public_url='{}:{}/'.format(
-                         canonical_url(CONFIGS, PUBLIC), port),
+                     s3_public_url='{}:{}/'.format(public_base, port),
                      s3_internal_url='{}:{}/'.format(
                          canonical_url(CONFIGS, INTERNAL), port),
                      s3_admin_url='{}:{}/'.format(
