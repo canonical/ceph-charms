@@ -359,6 +359,8 @@ options:
       The hostname or address of the public endpoints created for ceph-radosgw
       in the keystone identity provider. Multiple hostnames may be supplied as
       a comma-separated list. Whitespace and duplicate entries are ignored.
+      Keystone uses the first non-empty hostname for both the S3 and Swift
+      public endpoints. Reorder the list to change the advertised hostname.
       Each hostname is configured as a separate Apache TLS virtual host and
       receives a separate certificate request.
       .
