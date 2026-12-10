@@ -33,6 +33,7 @@ import rgw_hostname
 
 from charmhelpers.core.hookenv import (
     ERROR,
+    NoNetworkBinding,
     relation_get,
     relation_id as ch_relation_id,
     relation_ids,
@@ -43,6 +44,7 @@ from charmhelpers.core.hookenv import (
     close_port,
     relation_set,
     log,
+    network_get_primary_address,
     DEBUG,
     WARNING,
     Hooks, UnregisteredHookError,
@@ -78,6 +80,7 @@ from charmhelpers.contrib.network.ip import (
 from charmhelpers.contrib.openstack.context import ADDRESS_TYPES
 from charmhelpers.contrib.openstack.ip import (
     canonical_url,
+    local_address,
     PUBLIC, INTERNAL, ADMIN,
 )
 from charmhelpers.contrib.storage.linux.ceph import (
@@ -475,6 +478,23 @@ def identity_changed(relid=None):
     _identity_changed()
 
 
+def _get_cluster_peer_address(addr_type):
+    cidr_network = config('os-{}-network'.format(addr_type))
+    address = get_relation_ip(addr_type, cidr_network=cidr_network)
+    vip_config = config('vip')
+    vip_set = set(vip_config.split()) if vip_config else set()
+    if address not in vip_set:
+        return address
+
+    try:
+        address = network_get_primary_address(addr_type)
+    except (NotImplementedError, NoNetworkBinding):
+        address = local_address(unit_get_fallback='private-address')
+    if address in vip_set:
+        return local_address(unit_get_fallback='private-address')
+    return address
+
+
 @hooks.hook('cluster-relation-joined')
 def cluster_joined(rid=None):
     @restart_on_change(restart_map())
@@ -482,13 +502,11 @@ def cluster_joined(rid=None):
         settings = {}
 
         for addr_type in ADDRESS_TYPES:
-            address = get_relation_ip(
-                addr_type,
-                cidr_network=config('os-{}-network'.format(addr_type)))
+            address = _get_cluster_peer_address(addr_type)
             if address:
                 settings['{}-address'.format(addr_type)] = address
 
-        settings['private-address'] = get_relation_ip('cluster')
+        settings['private-address'] = _get_cluster_peer_address('cluster')
 
         relation_set(relation_id=rid, relation_settings=settings)
     _cluster_joined()

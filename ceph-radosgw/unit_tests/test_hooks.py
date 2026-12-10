@@ -505,6 +505,18 @@ class CephRadosGWTests(CharmTestCase):
                       'internal-address': '10.0.1.1',
                       'private-address': '10.0.3.1'})])
 
+    @patch('hooks.network_get_primary_address',
+           return_value='10.0.0.20')
+    @patch('hooks.local_address', return_value='10.0.0.20')
+    def test_cluster_joined_replaces_vip_with_unit_address(
+            self, _local_address, _network_get_primary_address):
+        self.test_config.set('vip', '10.0.0.10')
+        self.get_relation_ip.return_value = '10.0.0.10'
+
+        address = ceph_hooks._get_cluster_peer_address('public')
+
+        self.assertEqual('10.0.0.20', address)
+
     @patch.object(ceph_hooks, 'certs_changed')
     def test_cluster_changed(self, mock_certs_changed):
         _id_joined = self.patch('identity_joined')
