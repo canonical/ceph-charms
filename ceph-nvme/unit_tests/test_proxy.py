@@ -93,13 +93,15 @@ class TestBase(unittest.TestCase):
             out.append(1)
             p.serve()
 
-        mgr = multiprocessing.Manager()
+        # The local worker functions cannot be pickled by forkserver.
+        ctx = multiprocessing.get_context('fork')
+        mgr = ctx.Manager()
         out = mgr.list()
 
-        self.spdk = multiprocessing.Process(target=_mp_spdk,
-                                            args=(rpc_sock, self.PRE_CMDS))
+        self.spdk = ctx.Process(
+            target=_mp_spdk, args=(rpc_sock, self.PRE_CMDS))
         self.spdk.start()
-        self.proxy = multiprocessing.Process(target=_mp_proxy, args=(out,))
+        self.proxy = ctx.Process(target=_mp_proxy, args=(out,))
         self.proxy.start()
         self.local_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.local_sock.bind(('127.0.0.1', 0))
