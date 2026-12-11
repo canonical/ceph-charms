@@ -130,8 +130,9 @@ def resource_map():
     These will be managed for a single hook execution.
     """
     resource_map = deepcopy(BASE_RESOURCE_MAP)
+    https_enabled = https()
 
-    if not https():
+    if not https_enabled:
         resource_map.pop(APACHE_SITE_CONF)
         resource_map.pop(APACHE_SITE_24_CONF)
     else:
@@ -144,12 +145,12 @@ def resource_map():
 
     # Always manage mpm_event.conf when Apache is installed so that resetting
     # the mpm-* options re-renders the distro defaults instead of leaving the
-    # previously tuned file in place. Apache is only installed with TLS
-    # enabled, so skip this when its configuration directory is absent.
+    # previously tuned file in place. HTTP-only units have no Apache listener,
+    # so don't restart Apache or require it to be running on those units.
     if os.path.isdir(os.path.dirname(APACHE_MPM_EVENT_CONF)):
         resource_map[APACHE_MPM_EVENT_CONF] = {
             'contexts': [context.ApacheMPMEventContext()],
-            'services': ['apache2'],
+            'services': ['apache2'] if https_enabled else [],
         }
 
     return resource_map
