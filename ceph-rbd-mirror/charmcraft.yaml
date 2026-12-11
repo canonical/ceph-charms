@@ -3,25 +3,9 @@ type: charm
 parts:
   charm:
     after: [git-info]
-    plugin: nil
-    override-build: |
-      craftctl default
-      charm_tool_run() {
-        set +e
-        "$@"
-        rc=$?
-        set -e
-        if [ ${rc} -ge 100 ] && [ ${rc} -lt 200 ]; then
-          return 0
-        fi
-        return ${rc}
-      }
-      charm_tool_run charm proof
-      charm_build_dir="${CRAFT_PART_BUILD}/${CRAFT_PROJECT_NAME}"
-      rm -rf "${charm_build_dir}"
-      ln -s "${CRAFT_PART_INSTALL}" "${charm_build_dir}"
-      charm_tool_run charm build --binary-wheels-from-source -o "${CRAFT_PART_BUILD}"
-      rm "${charm_build_dir}"
+    plugin: reactive
+    reactive-charm-build-arguments:
+      - --binary-wheels-from-source
     build-packages:
       - tox
       - git

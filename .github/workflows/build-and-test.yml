@@ -131,6 +131,21 @@ jobs:
           sudo snap install charmcraft --classic
           tox -c ${{ matrix.part }} -e build
 
+      - name: Verify packed config and actions
+        env:
+          CHARM_DIR: ${{ matrix.part }}
+        run: |
+          for artifact in "$CHARM_DIR"/*.charm; do
+            for schema in config.yaml actions.yaml; do
+              if [[ -s "$CHARM_DIR/$schema" || -s "$CHARM_DIR/src/$schema" ]]; then
+                if ! unzip -p "$artifact" "$schema" >/dev/null; then
+                  echo "::error file=$artifact::Missing or unreadable $schema in packed charm"
+                  exit 1
+                fi
+              fi
+            done
+          done
+
       - name: Upload built charm
         uses: actions/upload-artifact@v4
         with:
