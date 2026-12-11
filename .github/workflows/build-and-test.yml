@@ -416,7 +416,7 @@ jobs:
           cat logs/cos-lite-status.yaml || true
 
           echo "==> COS Lite Juju debug-log (last 100 lines)"
-          juju debug-log -m ck8s-cloud:cos-lite --replay --tail 100 --no-tail > logs/cos-lite-debug-log.txt 2>&1 || true
+          juju debug-log -m ck8s-cloud:cos-lite --limit 100 > logs/cos-lite-debug-log.txt 2>&1 || true
 
           echo "==> k8s pod status in cos-lite namespace"
           lxc exec k8s-node -- k8s kubectl get pods -n cos-lite -o wide > logs/k8s-pods.txt 2>&1 || true
