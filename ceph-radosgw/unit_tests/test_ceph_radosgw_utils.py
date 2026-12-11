@@ -107,15 +107,14 @@ class CephRadosGWUtilTests(CharmTestCase):
 
     @patch('os.path.isdir')
     @patch.object(utils, 'service_name')
-    def test_resource_map_mpm_event_present_by_default(
+    def test_mpm_event_managed_without_requiring_apache_for_http(
             self, mock_service_name, mock_isdir):
-        # Always managed when Apache is installed so that resetting the
-        # options re-renders the distro defaults.
         mock_service_name.return_value = 'radosgw@localhost'
         mock_isdir.return_value = True
         self.https.return_value = False
-        resources = utils.resource_map()
-        self.assertIn(utils.APACHE_MPM_EVENT_CONF, resources.keys())
+        self.assertIn(utils.APACHE_MPM_EVENT_CONF, utils.resource_map())
+        self.assertNotIn('apache2', utils.services())
+        self.assertNotIn(utils.APACHE_MPM_EVENT_CONF, utils.restart_map())
 
     @patch('os.path.isdir')
     @patch.object(utils, 'service_name')
@@ -153,6 +152,8 @@ class CephRadosGWUtilTests(CharmTestCase):
         self.https.return_value = True
         mock_ctxt_config.side_effect = self.test_config.get
 
+        self.assertEqual(['apache2'],
+                         utils.restart_map()[utils.APACHE_MPM_EVENT_CONF])
         self.test_config.set('mpm-max-request-workers', 400)
         self.assertRegex(
             self._render_mpm_event_conf(),
