@@ -168,12 +168,16 @@ class TestCephDashboardCharmBase(CharmTestCase):
 
     def setUp(self):
         super().setUp(charm, self.PATCHES)
+        wait = patch.object(charm.tenacity, 'wait_fixed',
+                            return_value=charm.tenacity.wait_none())
+        wait.start()
+        self.addCleanup(wait.stop)
         self.harness = self.get_harness()
 
         self.socket.gethostname.return_value = 'server1'
         self.socket.getfqdn.return_value = 'server1.local'
         self.subprocess.check_output.return_value = (
-            b'{"enabled_modules": ["dashboard"]}')
+            b'{"dashboard": "https://10.0.0.20:443/"}')
 
     def get_harness(self):
         initial_config = {'grafana-api-url': None}
@@ -275,10 +279,112 @@ class TestCephDashboardCharmBase(CharmTestCase):
             rel_data['cert_requests'],
             '{"server1.local": {"sans": ["10.0.0.10", "server1"]}}')
 
+    def test_loadbalancer_bootstraps_tls_without_dashboard_endpoint(self):
+        self.subprocess.check_output.return_value = b'{}'
+        self.harness.begin()
+        self.harness.set_leader(True)
+        lb = self.harness.add_relation('loadbalancer', 'loadbalancer')
+        self.harness.add_relation_unit(lb, 'loadbalancer/0')
+        certificates = self.harness.add_relation('certificates', 'vault')
+        self.harness.add_relation_unit(certificates, 'vault/0')
+        self.harness.update_relation_data(
+            certificates, 'vault/0', {'ingress-address': '10.0.0.3'})
+        app_data = self.harness.get_relation_data(lb, 'ceph-dashboard')
+        unit_data = self.harness.get_relation_data(lb, 'ceph-dashboard/0')
+        self.assertIn('endpoints', app_data)
+        self.assertEqual(json.loads(app_data['endpoints'])[0]['frontend-port'],
+                         8443)
+        self.assertEqual(json.loads(unit_data['endpoints']), [{
+            'service-name': 'ceph-dashboard',
+            'backend-ip': '10.0.0.10',
+            'backend-port': 8443,
+        }])
+        cert_data = self.harness.get_relation_data(certificates,
+                                                   'ceph-dashboard/0')
+        self.assertNotIn('cert_requests', cert_data)
+
+        self.harness.update_relation_data(lb, 'loadbalancer', {
+            'frontends': json.dumps({
+                'ceph-dashboard': {'public': {'ip': ['10.0.0.50']}},
+            }),
+        })
+        self.harness.charm.framework.reemit()
+        request = json.loads(cert_data['cert_requests'])
+        self.assertIn('10.0.0.50', request['server1.local']['sans'])
+
+        self.subprocess.check_output.return_value = (
+            b'{"dashboard": "https://10.0.0.20:443/"}')
+        with patch.object(self.harness.charm.ingress,
+                          'request_loadbalancer') as request_loadbalancer:
+            self.harness.charm.on.update_status.emit()
+            request_loadbalancer.assert_not_called()
+
+    def test_dashboard_advertised_endpoint(self):
+        self.harness.begin()
+        for url, host, port in [
+                ('https://10.0.0.20:443/', '10.0.0.20', 443),
+                ('https://mgr.example:8443/', 'mgr.example', 8443),
+                ('https://[2001:db8::1]:9443/', '2001:db8::1', 9443)]:
+            with self.subTest(url=url):
+                self.subprocess.check_output.return_value = json.dumps(
+                    {'dashboard': url}).encode()
+                self.assertTrue(
+                    self.harness.charm._check_dashboard_responding())
+                self.socket.create_connection.assert_called_with(
+                    (host, port), timeout=5)
+        self.subprocess.check_output.assert_called_with(
+            ['ceph', 'mgr', 'services', '--format=json'], timeout=5)
+
+    def test_dashboard_probe_follows_manager_failover(self):
+        self.harness.begin()
+        self.subprocess.check_output.side_effect = [
+            b'{"dashboard": "https://10.0.0.20:443/"}',
+            b'{"dashboard": "https://10.0.0.21:443/"}',
+        ]
+
+        def connect(address, timeout):
+            if address == ('10.0.0.20', 443):
+                raise ConnectionRefusedError
+            return MagicMock()
+
+        self.socket.create_connection.side_effect = connect
+        self.assertTrue(self.harness.charm._check_dashboard_responding())
+        self.assertEqual(self.socket.create_connection.call_args_list, [
+            call(('10.0.0.20', 443), timeout=5),
+            call(('10.0.0.21', 443), timeout=5),
+        ])
+
+    def test_dashboard_probe_waits_for_advertised_endpoint(self):
+        self.harness.begin()
+        self.subprocess.check_output.side_effect = [
+            b'{}', b'{"dashboard": "https://10.0.0.20:443/"}',
+        ]
+        self.assertTrue(self.harness.charm._check_dashboard_responding())
+        self.socket.create_connection.assert_called_once_with(
+            ('10.0.0.20', 443), timeout=5)
+
+    def test_dashboard_endpoint_unavailable(self):
+        self.harness.begin()
+        for output in [b'{}', b'not json', b'{"dashboard": "https://host/"}',
+                       b'{"dashboard": "https://host:bad/"}']:
+            with self.subTest(output=output):
+                self.subprocess.check_output.return_value = output
+                self.assertFalse(
+                    self.harness.charm._check_dashboard_responding())
+        self.socket.create_connection.assert_not_called()
+
+    def test_dashboard_endpoint_command_failure(self):
+        self.harness.begin()
+        command = ['ceph', 'mgr', 'services', '--format=json']
+        for error in (subprocess.CalledProcessError(1, command),
+                      subprocess.TimeoutExpired(command, 5)):
+            with self.subTest(error=error):
+                self.subprocess.check_output.side_effect = error
+                self.assertFalse(
+                    self.harness.charm._check_dashboard_responding())
+        self.socket.create_connection.assert_not_called()
+
     def test_check_dashboard(self):
-        socket_mock = MagicMock()
-        self.socket.socket.return_value = socket_mock
-        socket_mock.connect_ex.return_value = 0
         self.ceph_utils.is_dashboard_enabled.return_value = True
         self.harness.begin()
         self.assertEqual(
@@ -297,21 +403,19 @@ class TestCephDashboardCharmBase(CharmTestCase):
             self.harness.charm.check_dashboard(),
             ActiveStatus())
 
-        socket_mock.connect_ex.return_value = 1
+        self.socket.create_connection.side_effect = OSError(
+            'Connection refused')
         self.assertEqual(
             self.harness.charm.check_dashboard(),
             BlockedStatus('Dashboard not responding'))
 
-        socket_mock.connect_ex.return_value = 0
+        self.socket.create_connection.side_effect = None
         self.ceph_utils.is_dashboard_enabled.return_value = False
         self.assertEqual(
             self.harness.charm.check_dashboard(),
             BlockedStatus('Dashboard is not enabled'))
 
     def test_check_dashboard_grafana(self):
-        socket_mock = MagicMock()
-        self.socket.socket.return_value = socket_mock
-        socket_mock.connect_ex.return_value = 0
         self.ceph_utils.is_dashboard_enabled.return_value = True
         rel_id = self.harness.add_relation('grafana-dashboard', 'grafana')
         self.harness.begin()
