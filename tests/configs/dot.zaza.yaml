@@ -1,6 +1,14 @@
 ---
 model_settings:
     logging-config: "<root>=INFO;unit=DEBUG"
+    cloudinit-userdata: |
+      preruncmd:
+        - |
+          cat > /etc/apt/preferences.d/ceph-sru.pref <<'EOF'
+          Package: src:ceph:any
+          Pin: release a=noble-proposed
+          Pin-Priority: 990
+          EOF
 
 runtime_config:
   TEST_MAX_RESOLVE_COUNT: 5
