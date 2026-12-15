@@ -1,2 +1,6 @@
 # https://github.com/boto/boto3/issues/4392
 boto3<1.36.0
+# keystoneauth1>=5.14 subscripts stevedore's Extension, which is only
+# generic from stevedore 5.6.0 on, but it declares just stevedore>=1.20.0,
+# so an older system stevedore is kept and the import fails.
+stevedore>=5.6.0
