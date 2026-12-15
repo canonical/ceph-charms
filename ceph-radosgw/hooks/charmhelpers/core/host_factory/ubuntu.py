@@ -32,6 +32,13 @@ UBUNTU_RELEASES = (
     'jammy',
     'kinetic',
     'lunar',
+    'mantic',
+    'noble',
+    'oracular',
+    'plucky',
+    'questing',
+    'resolute',
+    'stonking',
 )
 
 
