@@ -86,7 +86,7 @@ APACHE_PORTS_FILE = "/etc/apache2/ports.conf"
 APACHE_SITE_CONF = '/etc/apache2/sites-available/openstack_https_frontend'
 APACHE_SITE_24_CONF = '/etc/apache2/sites-available/' \
     'openstack_https_frontend.conf'
-
+APACHE_MPM_EVENT_CONF = '/etc/apache2/mods-available/mpm_event.conf'
 BASE_RESOURCE_MAP = OrderedDict([
     (HAPROXY_CONF, {
         'contexts': [context.HAProxyContext(singlenode_mode=True),
@@ -130,8 +130,9 @@ def resource_map():
     These will be managed for a single hook execution.
     """
     resource_map = deepcopy(BASE_RESOURCE_MAP)
+    https_enabled = https()
 
-    if not https():
+    if not https_enabled:
         resource_map.pop(APACHE_SITE_CONF)
         resource_map.pop(APACHE_SITE_24_CONF)
     else:
@@ -141,6 +142,17 @@ def resource_map():
             resource_map.pop(APACHE_SITE_24_CONF)
 
     resource_map[CEPH_CONF]['services'] = [service_name()]
+
+    # Always manage mpm_event.conf when Apache is installed so that resetting
+    # the mpm-* options re-renders the distro defaults instead of leaving the
+    # previously tuned file in place. HTTP-only units have no Apache listener,
+    # so don't restart Apache or require it to be running on those units.
+    if os.path.isdir(os.path.dirname(APACHE_MPM_EVENT_CONF)):
+        resource_map[APACHE_MPM_EVENT_CONF] = {
+            'contexts': [context.ApacheMPMEventContext()],
+            'services': ['apache2'] if https_enabled else [],
+        }
+
     return resource_map
 
 
