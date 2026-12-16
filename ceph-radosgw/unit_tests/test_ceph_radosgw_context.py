@@ -767,8 +767,12 @@ class ApacheContextTest(CharmTestCase):
 
         base_context = context.context.ApacheSSLContext
         with patch.object(context.context, 'https', return_value=True), \
+                patch.object(context.context, 'config',
+                             return_value=None), \
                 patch.object(context.context, 'relation_ids',
-                             return_value=['certificates:1']), \
+                             side_effect=lambda rel: (
+                                 ['certificates:1']
+                                 if rel == 'certificates' else [])), \
                 patch.object(context.context, 'related_units',
                              return_value=['vault/0']), \
                 patch.object(base_context, 'enable_modules'), \
