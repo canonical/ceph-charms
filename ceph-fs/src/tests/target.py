@@ -130,9 +130,28 @@ class CephFSTests(unittest.TestCase):
         self._write_testing_file_on_instance(self.CLIENT_UNITS[0])
         self._verify_testing_file_on_instance(self.CLIENT_UNITS[1])
 
+    def _raise_mds_start_limit(self, unit_name):
+        service = 'ceph-mds@$(hostname).service'
+        dropin_dir = f'/run/systemd/system/{service}.d'
+        dropin = f'{dropin_dir}/99-zaza-start-limit.conf'
+        run_via_ssh = zaza.utilities.generic.run_via_ssh
+        self.addCleanup(
+            run_via_ssh, unit_name=unit_name,
+            cmd=f'sudo rm -f "{dropin}" && sudo systemctl daemon-reload && '
+                f'sudo systemctl reset-failed "{service}"')
+        run_via_ssh(
+            unit_name=unit_name,
+            cmd=f'sudo mkdir -p "{dropin_dir}" && '
+                "printf '[Unit]\\nStartLimitBurst=20\\n' | "
+                f'sudo tee "{dropin}" >/dev/null && '
+                'sudo systemctl daemon-reload')
+
     def test_conf(self):
         """Test ceph to ensure juju config options are properly set."""
         self.TESTED_UNIT = 'ceph-fs/0'
+        # The changes below can restart the MDS several times in quick
+        # succession. Relax the start limit only for this test instance.
+        self._raise_mds_start_limit(self.TESTED_UNIT)
 
         def _get_conf():
             """get/parse ceph daemon response into dict.
