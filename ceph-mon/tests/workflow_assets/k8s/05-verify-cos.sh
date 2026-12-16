@@ -90,8 +90,12 @@ echo "    Loki URL: ${loki_url}"
 # ==============================================================================
 echo "==> Verifying Prometheus metrics"
 
+# ceph_health_detail is absent until Ceph records a health check. The overall
+# health status is exported even by a healthy cluster with no check history.
+prom_query_url="${prom_url}/api/v1/query?query=ceph_health_status"
+
 for i in $(seq 1 "${POLL_ATTEMPTS}"); do
-  curl_output=$(curl -s "${prom_url}/api/v1/query?query=ceph_health_detail")
+  curl_output=$(curl -s "$prom_query_url")
   prom_status=$(echo "$curl_output" | jq -r '.status')
   result_count=$(echo "$curl_output" | jq '.data.result | length')
   if [[ "$prom_status" == "success" && "$result_count" -gt 0 ]]; then
@@ -103,11 +107,11 @@ for i in $(seq 1 "${POLL_ATTEMPTS}"); do
 done
 
 # Final assertion
-curl_output=$(curl -s "${prom_url}/api/v1/query?query=ceph_health_detail")
+curl_output=$(curl -s "$prom_query_url")
 prom_status=$(echo "$curl_output" | jq -r '.status')
 result_count=$(echo "$curl_output" | jq '.data.result | length')
 if [[ "$prom_status" != "success" || "$result_count" -eq 0 ]]; then
-  echo "ERROR: Prometheus query for ceph_health_detail failed or returned no results: $curl_output" >&2
+  echo "ERROR: Prometheus query for ceph_health_status failed or returned no results: $curl_output" >&2
   exit 1
 fi
 echo "==> Prometheus metrics verification passed."
