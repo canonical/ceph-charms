@@ -118,3 +118,28 @@ class TestCephStatus(unittest.TestCase):
             )
         result = status.check_expected_osd_count()
         self.assertIsInstance(result, model.ActiveStatus)
+
+    @patch("ceph_status.ceph_utils")
+    def test_expected_osd_count_across_relations(self, ceph_utils, _hooks):
+        self.harness.begin()
+        self.harness.update_config({"expected-osd-count": 144})
+        status = ceph_status.StatusAssessor(self.harness.charm)
+        ceph_utils.is_bootstrapped.return_value = True
+        ceph_utils.is_quorum.return_value = True
+
+        for app, count in (("ceph-osd-a", 26), ("ceph-osd-b", 10)):
+            rel_id = self.harness.add_relation("osd", app)
+            for n in range(4):
+                unit = "{}/{}".format(app, n)
+                self.harness.add_relation_unit(rel_id, unit)
+                self.harness.update_relation_data(
+                    rel_id, unit, {"bootstrapped-osds": str(count)}
+                )
+
+        self.assertIsInstance(
+            status.check_expected_osd_count(), model.ActiveStatus
+        )
+        self.harness.update_config({"expected-osd-count": 145})
+        self.assertIsInstance(
+            status.check_expected_osd_count(), model.WaitingStatus
+        )

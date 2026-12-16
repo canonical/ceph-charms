@@ -53,3 +53,21 @@ class TestCephShared(unittest.TestCase):
         )
         have_enough = ceph_info.sufficient_osds(minimum_osds=77)
         self.assertTrue(have_enough)
+
+    def test_sufficient_osds_across_relations(self, _hooks):
+        self.harness.begin()
+        ceph_info = ceph_shared.CephMonInfo(self.harness.charm)
+        for app, count in (("ceph-osd-a", 26), ("ceph-osd-b", 10)):
+            rel_id = self.harness.add_relation("osd", app)
+            for n in range(4):
+                unit = "{}/{}".format(app, n)
+                self.harness.add_relation_unit(rel_id, unit)
+                self.harness.update_relation_data(
+                    rel_id, unit, {"bootstrapped-osds": str(count)}
+                )
+
+        self.assertTrue(ceph_info.sufficient_osds(minimum_osds=144))
+        self.assertFalse(ceph_info.sufficient_osds(minimum_osds=145))
+
+        self.harness.add_relation("osd", "ceph-osd-empty")
+        self.assertTrue(ceph_info.sufficient_osds(minimum_osds=144))
