@@ -15,9 +15,10 @@ import socket
 import string
 import subprocess
 import tempfile
-from subprocess import CalledProcessError
+from subprocess import CalledProcessError, TimeoutExpired
 from pathlib import Path
 from typing import List, Tuple, Union
+from urllib.parse import urlparse
 
 import charms_ceph.selog as selog
 import charms_ceph.utils as ceph_utils
@@ -161,6 +162,20 @@ class CephDashboardCharm(ops_openstack.core.OSBaseCharm):
 
         self._stored.set_default(is_started=False)
 
+    def _get_dashboard_endpoint(self) -> Union[Tuple[str, int], None]:
+        """Return the active dashboard host and port advertised by Ceph."""
+        try:
+            services = json.loads(subprocess.check_output(
+                ['ceph', 'mgr', 'services', '--format=json'], timeout=5))
+            endpoint = urlparse(services['dashboard'])
+            if (endpoint.scheme in ('http', 'https') and endpoint.hostname
+                    and endpoint.port):
+                return endpoint.hostname, endpoint.port
+        except (CalledProcessError, TimeoutExpired, OSError,
+                KeyError, TypeError, ValueError):
+            logger.debug('Dashboard endpoint is not available', exc_info=True)
+        return None
+
     def _request_loadbalancer(self, _event) -> None:
         """Send request to create loadbalancer"""
         self.ingress.request_loadbalancer(
@@ -260,19 +275,23 @@ class CephDashboardCharm(ops_openstack.core.OSBaseCharm):
             return False
 
     def _check_dashboard_responding(self) -> bool:
-        """Check the dashboard port is open"""
-
+        """Check the active dashboard's advertised port is open."""
         @tenacity.retry(wait=tenacity.wait_fixed(2),
-                        stop=tenacity.stop_after_attempt(30), reraise=True)
-        def _check_port(ip, port):
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            result = sock.connect_ex((ip, port))
-            assert result == 0
+                        stop=(tenacity.stop_after_attempt(30)
+                              | tenacity.stop_after_delay(60)),
+                        retry=tenacity.retry_if_exception_type(OSError),
+                        reraise=True)
+        def _probe_dashboard():
+            endpoint = self._get_dashboard_endpoint()
+            if endpoint is None:
+                raise ConnectionError('Dashboard endpoint is not available')
+            with socket.create_connection(endpoint, timeout=5):
+                pass
 
         try:
-            _check_port(self._get_bind_ip(), self.TLS_PORT)
+            _probe_dashboard()
             return True
-        except AssertionError:
+        except OSError:
             return False
 
     def _check_grafana_config(self) -> bool:

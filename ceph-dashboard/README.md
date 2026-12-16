@@ -69,6 +69,10 @@ applications:
 
     juju add-relation ceph-dashboard:loadbalancer openstack-loadbalancer:loadbalancer
 
+The load balancer uses port `8443` for both the VIP and the dashboard backends.
+If you changed the Ceph dashboard listener port for direct access, restore it
+to `8443` on each manager before using this relation.
+
 ### Dashboard user
 
 Credentials are needed to log in to the dashboard. Set these up by applying an
