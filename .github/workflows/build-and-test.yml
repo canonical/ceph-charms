@@ -198,6 +198,23 @@ jobs:
             ln "${SUITE}_ubuntu-26.04-amd64.charm" "$SUITE.charm"
           fi
 
+          # NFS's ops-openstack cannot infer a release from a PPA name.
+          # Enable the PPA before install, keeping the charm source at distro.
+          if [[ "$SUITE" == ceph-nfs ]]; then
+            export TEST_MODEL_SETTINGS='cloudinit-userdata=apt: {sources: {ceph: {source: ppa:lmlogiudice/ceph-lp2166817-proposed}}}'
+          elif [[ "$SUITE" == ceph-mon || "$SUITE" == ceph-fs ]]; then
+            # Noble's Cinder and ceph-fuse clients need Squid 19.2.6 to read
+            # Tentacle 20.2.4's aes256k keys. Prefer only Ceph from proposed.
+            export TEST_MODEL_SETTINGS='cloudinit-userdata=preruncmd:
+              - |
+                if grep -qw noble /etc/os-release
+                then
+                  echo "deb http://archive.ubuntu.com/ubuntu noble-proposed main universe" > /etc/apt/sources.list.d/ceph-proposed.list
+                  printf "Package: src:ceph\nPin: version 19.2.6-*\nPin-Priority: 501\n" > /etc/apt/preferences.d/ceph-proposed
+                  apt-get update
+                fi'
+          fi
+
           if [[ -f "$SUITE/src/tox.ini" ]]; then
             tox -c "$SUITE/src" -e func-dev
           else

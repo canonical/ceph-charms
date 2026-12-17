@@ -17,6 +17,7 @@ applications:
     num_units: 3
     options:
       monitor-count: 3
+      source: &source ppa:lmlogiudice/ceph-lp2166817-proposed
     to:
       - '0'
       - '1'
@@ -25,6 +26,8 @@ applications:
   ceph-osd:
     charm: ../../../ceph-osd_ubuntu-26.04-amd64.charm
     num_units: 3
+    options:
+      source: *source
     storage:
       osd-devices: '10G,1'
     to:
