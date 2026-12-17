@@ -1,0 +1,18 @@
+{% if TEST_CHARM_DIR is defined %}
+# The base bundle already installs the proxy and both aliases from a file.
+applications:
+  ceph-mon:
+    charm: {{ (TEST_CHARM_DIR ~ "/ceph-mon_ubuntu-26.04-amd64.charm") | tojson }}
+    channel: ""
+  ceph-osd:
+    charm: {{ (TEST_CHARM_DIR ~ "/ceph-osd_ubuntu-26.04-amd64.charm") | tojson }}
+    channel: ""
+  ceph-fs:
+    charm: {{ (TEST_CHARM_DIR ~ "/ceph-fs_ubuntu-26.04-amd64.charm") | tojson }}
+    channel: ""
+  ceph-radosgw:
+    charm: {{ (TEST_CHARM_DIR ~ "/ceph-radosgw_ubuntu-26.04-amd64.charm") | tojson }}
+    channel: ""
+{% else %}
+applications: {}
+{% endif %}

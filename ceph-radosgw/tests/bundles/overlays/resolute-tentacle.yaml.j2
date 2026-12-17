@@ -1,0 +1,12 @@
+{% if TEST_CHARM_DIR is defined %}
+# Leave RGW on Charmhub so this suite tests the upgrade to the new build.
+applications:
+  ceph-mon:
+    charm: {{ (TEST_CHARM_DIR ~ "/ceph-mon_ubuntu-26.04-amd64.charm") | tojson }}
+    channel: ""
+  ceph-osd:
+    charm: {{ (TEST_CHARM_DIR ~ "/ceph-osd_ubuntu-26.04-amd64.charm") | tojson }}
+    channel: ""
+{% else %}
+applications: {}
+{% endif %}
