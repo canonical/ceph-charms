@@ -39,6 +39,32 @@ In addition to the charms, the monorepo also contains libraries, dependencies, m
 - [terraform](https://github.com/canonical/ceph-charms/tree/main/terraform): Maintains terraform modules used for charm deployments.
 - [tests](https://github.com/canonical/ceph-charms/tree/main/tests): Miscellaneous scripts used to facilitate testing.
 
+## Functional tests in CI
+
+On a pull request that changes a charm, Build/Test builds all nine charms but runs only the changed charm's `func-dev` suite and the suites whose development bundles deploy it. For example, changing `ceph-radosgw` runs the gateway and proxy suites. Changing `ceph-fs` runs FS, NFS and proxy. Changing MON or OSD runs all nine suites and the separate COS deployment.
+
+Changes to functional tests, overlays or functional test dependencies select only their own suite. FS and RBD mirror keep their functional `tox.ini` and `test-requirements.txt` under `src/`; their root `test-requirements.txt` affects only unit tests. Root `tox.ini` files also control charm builds, so changes to them still select consumers.
+
+Unit tests and `.stestr.conf` changes need no deployment. COS uses a separate bundle, so changes to COS assets select COS, but editing the `ceph-mon` test overlay does not. Changes to `constraints/`, the shared library, build scripts, CI helpers, runner configuration or the Build/Test workflow run the full set. Documentation and Terraform changes alone do not trigger charm builds.
+
+For a manual run, enter a charm name in `part` to run the same suites as a code change to that charm. For example, `ceph-radosgw` runs both the gateway and proxy suites. Leave `part` blank to run everything, as the nightly job does.
+
+### Fresh installs and upgrades
+
+All nine builds must succeed before functional or COS deployments start, including on nightly and manual runs. CI downloads the Ubuntu 26.04 amd64 archives into the checkout root and sets `TEST_CHARM_DIR` to that directory. Zaza renders each suite's [bundle overlay](ceph-proxy/tests/bundles/overlays/resolute-tentacle.yaml.j2) using those files. Missing dependencies do not fall back to Charmhub.
+
+The proxy suite installs the new gateway immediately. The gateway's own suite starts from `tentacle/edge` and `CharmRefreshAll` upgrades it to the same build. Only the upgrade target gets a matching short filename. Proxy and NVMe install their own builds directly.
+
+### Reproduce a CI deployment
+
+Leave `TEST_CHARM_DIR` unset for ordinary local runs. To reproduce the proxy job, put the platform archives for proxy, MON, OSD, FS and RGW (for example, `ceph-radosgw_ubuntu-26.04-amd64.charm`) in a clean checkout root. With Juju and tox available, run:
+
+```bash
+TEST_CHARM_DIR="$PWD" tox -c ceph-proxy -e func-dev
+```
+
+For an upgrade suite, first link its platform archive to the application name, for example `ln ceph-radosgw_ubuntu-26.04-amd64.charm ceph-radosgw.charm`. Remove the link afterwards because Zaza can refresh any matching application. To check selection and overlay rendering without a Juju controller, install PyYAML and Jinja2 and run `python3 -m unittest discover -s tests/scripts`.
+
 ## Documentation
 
 Each individual charm contains a README section with details about the specific charm, including its description, functionality, usage and contributing guide.
