@@ -72,13 +72,26 @@ lxc exec "${VM_NAME}" -- k8s enable ingress
 echo "==> Enabling load-balancer"
 lxc exec "${VM_NAME}" -- k8s enable load-balancer
 
-# MetalLB webhook needs its pods running before config can be applied.
-echo "==> Waiting for MetalLB pods to be ready"
-lxc exec "${VM_NAME}" -- k8s kubectl wait \
-  --for=condition=ready pod \
-  -l app.kubernetes.io/name=metallb \
-  -n metallb-system \
-  --timeout=300s
+# A pod selector can match neither workload, or just the first one to start.
+metallb_kubectl=(lxc exec "${VM_NAME}" -- k8s kubectl -n metallb-system)
+metallb_deadline=$((SECONDS + 300))
+wait_for_metallb() {
+  local remaining=$((metallb_deadline - SECONDS))
+  (( remaining > 0 )) || return 1
+  "${metallb_kubectl[@]}" wait --timeout="${remaining}s" "$@"
+}
+
+echo "==> Waiting for the MetalLB controller and speaker to be ready"
+# This single-node cluster needs one ready speaker, not a 0/0 DaemonSet rollout.
+if ! wait_for_metallb --for=create deployment/metallb-controller ||
+   ! wait_for_metallb --for=create daemonset/metallb-speaker ||
+   ! wait_for_metallb --for=condition=Available deployment/metallb-controller ||
+   ! wait_for_metallb --for=jsonpath='{.status.numberReady}'=1 daemonset/metallb-speaker; then
+  echo "ERROR: MetalLB did not become ready." >&2
+  "${metallb_kubectl[@]}" get pods -o wide || true
+  "${metallb_kubectl[@]}" get events --sort-by='.lastTimestamp' || true
+  exit 1
+fi
 
 echo "==> Configuring load-balancer L2 mode with CIDRs: ${LB_CIDRS}"
 lxc exec "${VM_NAME}" -- k8s set \
