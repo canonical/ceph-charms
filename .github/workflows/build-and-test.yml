@@ -129,7 +129,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: charm-artifact-${{ matrix.part }}
-          path: "./${{ matrix.part }}/*.charm"
+          # A short <application>.charm name would trigger a Zaza refresh.
+          path: "./${{ matrix.part }}/${{ matrix.part }}_ubuntu-26.04-amd64.charm"
+          if-no-files-found: error
 
   functional-test:
     needs:
@@ -144,18 +146,16 @@ jobs:
         part: ${{ fromJson(needs.modifiedparts.outputs.suites) }}
       fail-fast: false
     steps:
-      - name: Download charm
-        uses: actions/download-artifact@v4
-        with:
-          name: charm-artifact-${{ matrix.part }}
-          pattern: charm-artifact-*
-          merge-multiple: true
-          path: ~/artifacts/
-
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Download the candidate archives to the checkout root
+        uses: actions/download-artifact@v4
+        with:
+          pattern: charm-artifact-*
+          merge-multiple: true
 
       - name: Copy utils
         run: cp tests/scripts/actionutils.sh $HOME
@@ -188,13 +188,20 @@ jobs:
           ~/actionutils.sh cacheimgs "ubuntu@26.04"
 
       - name: Run the tests
+        env:
+          SUITE: ${{ matrix.part }}
+          TEST_CHARM_DIR: ${{ github.workspace }}
         run: |
-          date
-          mv ~/artifacts/*.charm ./
-          if [[ -f "./${{ matrix.part }}/src/tox.ini" ]]; then
-            tox -c ${{ matrix.part }}/src -e func-dev
+          # Only upgrade targets need a filename that CharmRefreshAll matches.
+          # Proxy and NVMe install their own builds from the start.
+          if [[ "$SUITE" != ceph-proxy && "$SUITE" != ceph-nvme ]]; then
+            ln "${SUITE}_ubuntu-26.04-amd64.charm" "$SUITE.charm"
+          fi
+
+          if [[ -f "$SUITE/src/tox.ini" ]]; then
+            tox -c "$SUITE/src" -e func-dev
           else
-            tox -c ${{ matrix.part }} -e func-dev
+            tox -c "$SUITE" -e func-dev
           fi
 
       - name: Generate crash dumps
@@ -316,7 +323,7 @@ jobs:
       - name: Deploy Ceph cluster over LXD
         run: |
           set -eux
-          mv ~/artifacts/ceph-mon.charm ./ceph-mon.charm
+          mv ~/artifacts/ceph-mon_ubuntu-26.04-amd64.charm ./ceph-mon.charm
           juju add-model ceph-cos-test
           juju deploy ./ceph-mon/tests/workflow_assets/ceph-cos.yaml
           juju wait-for application ceph-mon --query='forEach(units, unit => unit.workload-status=="active" && unit.agent-status=="idle")' --timeout=20m
