@@ -135,6 +135,7 @@ jobs:
         run: ~/actionutils.sh cleaript
 
       - name: Setup LXD
+        timeout-minutes: 30
         run: |
           if [[ "$(snap list | grep -c lxd)" -eq 0 ]]; then
             sudo snap install lxd --channel=5.21/stable
@@ -144,6 +145,7 @@ jobs:
           fi
 
       - name: Install and configure tests
+        timeout-minutes: 30
         run: |
           date
           ~/actionutils.sh setup_functest
