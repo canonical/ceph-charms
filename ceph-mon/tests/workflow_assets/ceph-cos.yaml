@@ -13,7 +13,7 @@ machines:
 
 applications:
   ceph-mon:
-    charm: ../../../ceph-mon.charm 
+    charm: ../../../ceph-mon_ubuntu-26.04-amd64.charm
     num_units: 3
     options:
       monitor-count: 3
@@ -23,9 +23,8 @@ applications:
       - '2'
 
   ceph-osd:
-    charm: ch:ceph-osd
+    charm: ../../../ceph-osd_ubuntu-26.04-amd64.charm
     num_units: 3
-    channel: latest/edge
     storage:
       osd-devices: '10G,1'
     to:

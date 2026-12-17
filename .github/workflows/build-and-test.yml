@@ -274,18 +274,16 @@ jobs:
             loki_application: opentelemetry-collector
             loki_log_filter: ceph
     steps:
-      - name: Download charm
-        uses: actions/download-artifact@v4
-        with:
-          name: charm-artifact-ceph-mon
-          pattern: charm-artifact-*
-          merge-multiple: true
-          path: ~/artifacts/
-
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Download the monitor and OSD candidates
+        uses: actions/download-artifact@v4
+        with:
+          pattern: charm-artifact-ceph-{mon,osd}
+          merge-multiple: true
 
       - name: Setup LXD
         uses: canonical/setup-lxd@v0.1.1
@@ -323,9 +321,12 @@ jobs:
       - name: Deploy Ceph cluster over LXD
         run: |
           set -eux
-          mv ~/artifacts/ceph-mon_ubuntu-26.04-amd64.charm ./ceph-mon.charm
           juju add-model ceph-cos-test
           juju deploy ./ceph-mon/tests/workflow_assets/ceph-cos.yaml
+          juju status --format=json | jq -e '
+            .applications as $apps |
+            all("ceph-mon", "ceph-osd";
+              $apps[.]["charm-origin"] == "local" and $apps[.]["charm-name"] == .)'
           juju wait-for application ceph-mon --query='forEach(units, unit => unit.workload-status=="active" && unit.agent-status=="idle")' --timeout=20m
           juju wait-for application ceph-osd --query='forEach(units, unit => unit.workload-status=="active" && unit.agent-status=="idle")' --timeout=20m
           juju status
