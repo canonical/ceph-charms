@@ -45,6 +45,11 @@ class HAProxyContextTests(CharmTestCase):
         self.config.side_effect = self.test_config.get
         self.cmp_pkgrevno.return_value = 1
         self.arch.return_value = 'amd64'
+        # cluster.https() now consults cert_utils.get_certificate_request()
+        patcher = patch('charmhelpers.contrib.openstack.cert_utils.'
+                        'get_certificate_request', return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     @patch('charmhelpers.contrib.openstack.context.get_relation_ip')
     @patch('charmhelpers.contrib.openstack.context.mkdir')
@@ -84,6 +89,11 @@ class MonContextTest(CharmTestCase):
         self.arch.return_value = 'amd64'
         self.test_config.set('zonegroup', 'zonegroup1')
         self.test_config.set('realm', 'realmX')
+        # cluster.https() now consults cert_utils.get_certificate_request()
+        patcher = patch('charmhelpers.contrib.openstack.cert_utils.'
+                        'get_certificate_request', return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     @staticmethod
     def plain_list_stub(key):
