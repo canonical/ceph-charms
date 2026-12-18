@@ -1,0 +1,8 @@
+{% if TEST_CHARM_DIR is defined %}
+applications:
+  ceph-osd:
+    charm: {{ (TEST_CHARM_DIR ~ "/ceph-osd_ubuntu-26.04-amd64.charm") | tojson }}
+    channel: ""
+{% else %}
+applications: {}
+{% endif %}

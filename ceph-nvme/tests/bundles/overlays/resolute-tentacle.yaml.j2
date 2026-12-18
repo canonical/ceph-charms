@@ -1,0 +1,15 @@
+{% if TEST_CHARM_DIR is defined %}
+applications:
+  ceph-mon:
+    charm: {{ (TEST_CHARM_DIR ~ "/ceph-mon_ubuntu-26.04-amd64.charm") | tojson }}
+    channel: ""
+  ceph-osd:
+    charm: {{ (TEST_CHARM_DIR ~ "/ceph-osd_ubuntu-26.04-amd64.charm") | tojson }}
+    channel: ""
+  # This suite has no refresh step, so install the NVMe build immediately.
+  ceph-nvme:
+    charm: {{ (TEST_CHARM_DIR ~ "/ceph-nvme_ubuntu-26.04-amd64.charm") | tojson }}
+    channel: ""
+{% else %}
+applications: {}
+{% endif %}

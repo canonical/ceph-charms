@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       part:
-        description: 'Name of the charm to build/test manually. Defaults to all charms'
+        description: 'Name a charm to run its suite and suites that deploy it. Leave blank to run everything.'
         required: false
         default: ''
 
@@ -22,59 +22,38 @@ jobs:
     if: ${{ github.event_name != 'schedule' || github.repository == 'canonical/ceph-charms' }}
     runs-on: ubuntu-latest
     outputs:
-      parts: ${{ steps.determine-parts.outputs.parts }}
+      builds: ${{ steps.determine-parts.outputs.builds }}
+      suites: ${{ steps.determine-parts.outputs.suites }}
+      cos: ${{ steps.determine-parts.outputs.cos }}
       shared_library: ${{ steps.determine-parts.outputs.shared_library }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Only needed for runs triggered by a code change (PRs). Manual
-      # and nightly runs pick charms without a diff -- all charms, or
-      # just the `part` input.
       - name: Get modified files
         id: changed-files
         if: ${{ github.event_name != 'workflow_dispatch' && github.event_name != 'schedule' }}
         uses: tj-actions/changed-files@823fcebdb31bb35fdf2229d9f769b400309430d0 # v46.0.3
+        with:
+          # Python reads JSON from CHANGED_FILES, not a shell command.
+          # Shell escaping would turn parentheses into invalid JSON escapes.
+          matrix: true
+          safe_output: false
+          # Select both owners when a file moves between charms.
+          output_renamed_files_as_deleted_and_added: true
+          fail_on_initial_diff_error: true
 
-      - name: Determine charms to build/test
+      - name: Test the CI helpers
+        run: |
+          sudo apt-get -qq install python3-yaml python3-jinja2
+          /usr/bin/python3 -m unittest discover -s tests/scripts
+
+      - name: Select builds and functional suites
         id: determine-parts
         env:
           INPUT_PART: ${{ inputs.part }}
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
-          ALL_MOD_FILES: ${{ steps.changed-files.outputs.all_modified_files }}
-        run: |
-          shared_library=false
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] || [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
-            if [ -n "$INPUT_PART" ]; then
-              # Manual run with a specified charm
-              components=($INPUT_PART)
-            else
-              # Manual or scheduled run, no charm specified -> run all
-              components=($(find . -maxdepth 1 -type d ! -path '.' -exec bash -c '[[ -f "$0/charmcraft.yaml" ]] && basename "$0"' {} \; | sort))
-            fi
-          else
-            # Automatic run: use changed-files to determine modified charms
-            echo "Modified files to eval: ${ALL_MOD_FILES}"
-            components=()
-            # Only charms can be packed; test the shared library separately.
-            for file in ${ALL_MOD_FILES} ; do
-              component=$(echo "$file" | cut -d "/" -f1)
-              if [[ -f "./$component/charmcraft.yaml" ]]; then
-                # This is a charm.
-                components+=("$component")
-              elif [[ "$component" == "charms.ceph" ]]; then
-                # Run shared-library tests without trying to pack it as a charm.
-                # TODO: Add dependent charms here.
-                shared_library=true
-              fi
-            done
-            # Remove dups
-            components=($(echo "${components[@]}" | tr ' ' '\n' | sort -u))
-          fi
-          json_output=$(jq --compact-output --null-input '$ARGS.positional' --args -- "${components[@]}")
-          echo "Modified parts: $json_output"
-          echo "parts=$json_output" >> $GITHUB_OUTPUT
-          echo "shared_library=$shared_library" >> $GITHUB_OUTPUT
+          CHANGED_FILES: ${{ steps.changed-files.outputs.all_modified_files }}
+        run: /usr/bin/python3 tests/scripts/ci_matrix.py
 
   shared-library:
     needs: modifiedparts
@@ -100,10 +79,10 @@ jobs:
     needs: modifiedparts
     name: Build the charm
     runs-on: ubuntu-latest
-    if: ${{ needs.modifiedparts.outputs.parts != '[]' }}
+    if: ${{ needs.modifiedparts.outputs.builds != '[]' }}
     strategy:
       matrix:
-        part: ${{ fromJson(needs.modifiedparts.outputs.parts) }}
+        part: ${{ fromJson(needs.modifiedparts.outputs.builds) }}
       fail-fast: false
     steps:
       - name: Checkout
@@ -150,7 +129,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: charm-artifact-${{ matrix.part }}
-          path: "./${{ matrix.part }}/*.charm"
+          # A short <application>.charm name would trigger a Zaza refresh.
+          path: "./${{ matrix.part }}/${{ matrix.part }}_ubuntu-26.04-amd64.charm"
+          if-no-files-found: error
 
   functional-test:
     needs:
@@ -158,36 +139,23 @@ jobs:
       - build
     name: Functional tests
     runs-on: [self-hosted, linux, amd64, X64, large, noble]
-    # A job that `needs: build` is normally skipped if ANY build failed.
-    # Nightly/manual runs build all nine charms, and one failed build
-    # shouldn't stop the other eight from being tested. So, run when:
-    # - the run wasn't cancelled, and
-    # - the charm list was computed and isn't empty, and
-    # - either all builds passed (still required for PRs), or this is a
-    #   nightly/manual run (test what did build; a charm whose build
-    #   failed simply fails here at the artifact download).
-    if: >-
-      ${{ !cancelled() && needs.modifiedparts.result == 'success' &&
-      needs.modifiedparts.outputs.parts != '[]' &&
-      (needs.build.result == 'success' ||
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    # Every deployment needs the complete build matrix, including nightly runs.
+    if: ${{ needs.build.result == 'success' && needs.modifiedparts.outputs.suites != '[]' }}
     strategy:
       matrix:
-        part: ${{ fromJson(needs.modifiedparts.outputs.parts) }}
+        part: ${{ fromJson(needs.modifiedparts.outputs.suites) }}
       fail-fast: false
     steps:
-      - name: Download charm
-        uses: actions/download-artifact@v4
-        with:
-          name: charm-artifact-${{ matrix.part }}
-          pattern: charm-artifact-*
-          merge-multiple: true
-          path: ~/artifacts/
-
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Download the candidate archives to the checkout root
+        uses: actions/download-artifact@v4
+        with:
+          pattern: charm-artifact-*
+          merge-multiple: true
 
       - name: Copy utils
         run: cp tests/scripts/actionutils.sh $HOME
@@ -220,13 +188,37 @@ jobs:
           ~/actionutils.sh cacheimgs "ubuntu@26.04"
 
       - name: Run the tests
+        env:
+          SUITE: ${{ matrix.part }}
+          TEST_CHARM_DIR: ${{ github.workspace }}
         run: |
-          date
-          mv ~/artifacts/*.charm ./
-          if [[ -f "./${{ matrix.part }}/src/tox.ini" ]]; then
-            tox -c ${{ matrix.part }}/src -e func-dev
+          # Only upgrade targets need a filename that CharmRefreshAll matches.
+          # Proxy and NVMe install their own builds from the start.
+          if [[ "$SUITE" != ceph-proxy && "$SUITE" != ceph-nvme ]]; then
+            ln "${SUITE}_ubuntu-26.04-amd64.charm" "$SUITE.charm"
+          fi
+
+          # NFS's ops-openstack cannot infer a release from a PPA name.
+          # Enable the PPA before install, keeping the charm source at distro.
+          if [[ "$SUITE" == ceph-nfs ]]; then
+            export TEST_MODEL_SETTINGS='cloudinit-userdata=apt: {sources: {ceph: {source: ppa:lmlogiudice/ceph-lp2166817-proposed}}}'
+          elif [[ "$SUITE" == ceph-mon || "$SUITE" == ceph-fs ]]; then
+            # Noble's Cinder and ceph-fuse clients need Squid 19.2.6 to read
+            # Tentacle 20.2.4's aes256k keys. Prefer only Ceph from proposed.
+            export TEST_MODEL_SETTINGS='cloudinit-userdata=preruncmd:
+              - |
+                if grep -qw noble /etc/os-release
+                then
+                  echo "deb http://archive.ubuntu.com/ubuntu noble-proposed main universe" > /etc/apt/sources.list.d/ceph-proposed.list
+                  printf "Package: src:ceph\nPin: version 19.2.6-*\nPin-Priority: 501\n" > /etc/apt/preferences.d/ceph-proposed
+                  apt-get update
+                fi'
+          fi
+
+          if [[ -f "$SUITE/src/tox.ini" ]]; then
+            tox -c "$SUITE/src" -e func-dev
           else
-            tox -c ${{ matrix.part }} -e func-dev
+            tox -c "$SUITE" -e func-dev
           fi
 
       - name: Generate crash dumps
@@ -265,12 +257,8 @@ jobs:
     name: COS integration (${{ matrix.agent }})
     runs-on: [self-hosted, linux, amd64, X64, large, noble]
     timeout-minutes: 120
-    # Same rule as functional-test, but only when ceph-mon is in the list
-    if: >-
-      ${{ !cancelled() && needs.modifiedparts.result == 'success' &&
-      contains(needs.modifiedparts.outputs.parts, 'ceph-mon') &&
-      (needs.build.result == 'success' ||
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    # COS deploys its own bundle independently of the Zaza suites.
+    if: ${{ needs.build.result == 'success' && needs.modifiedparts.outputs.cos == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -303,18 +291,16 @@ jobs:
             loki_application: opentelemetry-collector
             loki_log_filter: ceph
     steps:
-      - name: Download charm
-        uses: actions/download-artifact@v4
-        with:
-          name: charm-artifact-ceph-mon
-          pattern: charm-artifact-*
-          merge-multiple: true
-          path: ~/artifacts/
-
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Download the monitor and OSD candidates
+        uses: actions/download-artifact@v4
+        with:
+          pattern: charm-artifact-ceph-{mon,osd}
+          merge-multiple: true
 
       - name: Setup LXD
         uses: canonical/setup-lxd@v0.1.1
@@ -352,9 +338,12 @@ jobs:
       - name: Deploy Ceph cluster over LXD
         run: |
           set -eux
-          mv ~/artifacts/ceph-mon.charm ./ceph-mon.charm
           juju add-model ceph-cos-test
           juju deploy ./ceph-mon/tests/workflow_assets/ceph-cos.yaml
+          juju status --format=json | jq -e '
+            .applications as $apps |
+            all("ceph-mon", "ceph-osd";
+              $apps[.]["charm-origin"] == "local" and $apps[.]["charm-name"] == .)'
           juju wait-for application ceph-mon --query='forEach(units, unit => unit.workload-status=="active" && unit.agent-status=="idle")' --timeout=20m
           juju wait-for application ceph-osd --query='forEach(units, unit => unit.workload-status=="active" && unit.agent-status=="idle")' --timeout=20m
           juju status

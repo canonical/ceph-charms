@@ -13,19 +13,21 @@ machines:
 
 applications:
   ceph-mon:
-    charm: ../../../ceph-mon.charm 
+    charm: ../../../ceph-mon_ubuntu-26.04-amd64.charm
     num_units: 3
     options:
       monitor-count: 3
+      source: &source ppa:lmlogiudice/ceph-lp2166817-proposed
     to:
       - '0'
       - '1'
       - '2'
 
   ceph-osd:
-    charm: ch:ceph-osd
+    charm: ../../../ceph-osd_ubuntu-26.04-amd64.charm
     num_units: 3
-    channel: latest/edge
+    options:
+      source: *source
     storage:
       osd-devices: '10G,1'
     to:

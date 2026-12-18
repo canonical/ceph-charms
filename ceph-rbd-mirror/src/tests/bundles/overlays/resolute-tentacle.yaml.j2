@@ -1,0 +1,21 @@
+{% if TEST_CHARM_DIR is defined %}
+applications:
+  ceph-mon:
+    charm: {{ (TEST_CHARM_DIR ~ "/ceph-mon_ubuntu-26.04-amd64.charm") | tojson }}
+    channel: ""
+  ceph-mon-b:
+    charm: {{ (TEST_CHARM_DIR ~ "/ceph-mon_ubuntu-26.04-amd64.charm") | tojson }}
+    channel: ""
+  ceph-osd:
+    charm: {{ (TEST_CHARM_DIR ~ "/ceph-osd_ubuntu-26.04-amd64.charm") | tojson }}
+    channel: ""
+  ceph-osd-b:
+    charm: {{ (TEST_CHARM_DIR ~ "/ceph-osd_ubuntu-26.04-amd64.charm") | tojson }}
+    channel: ""
+  # Site B starts on the same build that the primary will upgrade to.
+  ceph-rbd-mirror-b:
+    charm: {{ (TEST_CHARM_DIR ~ "/ceph-rbd-mirror_ubuntu-26.04-amd64.charm") | tojson }}
+    channel: ""
+{% else %}
+applications: {}
+{% endif %}
